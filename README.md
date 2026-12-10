@@ -1,0 +1,74 @@
+<p align="center"><img src="ui/logo.png" width="96" alt="Autrex Mini"></p>
+
+<h1 align="center">Autrex Mini</h1>
+
+<p align="center">
+  Pick a League of Legends skin, press Apply, play. Open source, small and fast.<br>
+  <a href="https://github.com/Spryzenweb/autrex-mini/releases/latest"><b>Download for Windows</b></a> ·
+  <a href="https://autrex.app/mods">Custom skins</a> ·
+  <a href="https://discord.com/invite/9pRAkEmu5e">Discord</a>
+</p>
+
+---
+
+Autrex Mini is the skin changer from [Autrex](https://autrex.app), cut down to one
+job. It does not use LTK (cslol): skins are written straight into the game's own
+WAD files with **WadAlign**, in a way that keeps every archive's header and table
+of contents byte-for-byte the game's, and the game's files come back when the
+match ends.
+
+## Features
+
+- Every champion and skin, chromas included (skins the library does not have are greyed out)
+- Your own custom mods: `.fantome` and `.zip` skins, maps, fonts and HUD mods, each with an on/off switch
+- One click to put the game files back
+- Skin packages downloaded once and cached, checked against the library's hashes
+- Repeat builds in a second or two (placement plans are cached per game version)
+
+## How to use
+
+1. Install and open Autrex Mini. It finds League of Legends by itself; if it doesn't, press **Game folder**.
+2. Pick a champion on the left, then a skin (and a chroma if you like).
+3. Optional: under **Custom mods**, press **+ Add** for your own mods. More at [autrex.app/mods](https://autrex.app/mods).
+4. Press **Apply** before your match starts.
+5. **Keep Autrex Mini open** until the match ends: it restores the game's files when the game closes.
+   If the app was closed early, opening it again restores them.
+
+Windows only.
+
+## Building
+
+Needs [Rust](https://rustup.rs) and Node.js (only for the Tauri CLI).
+
+```bash
+npx @tauri-apps/cli@2 build
+```
+
+The installer lands in `src-tauri/target/release/bundle/nsis/`. Pushing a `v*` tag
+builds it on GitHub Actions and attaches it to a release.
+
+## Layout
+
+| Path | What it is |
+| --- | --- |
+| `ui/` | The whole interface: plain HTML, CSS and JavaScript, no build step |
+| `src-tauri/src/lib.rs` | Commands the UI calls: state, apply, restore, custom mods |
+| `src-tauri/src/skins.rs` | Downloads skins from LeagueSkins, checked against its manifest |
+| `src-tauri/src/custom_mods.rs` | The user's own mods |
+| `src-tauri/src/wadalign/` | The injector: WAD patching, BIN/GameData edits, placement plans, restore |
+
+## Credits
+
+- Skins come from [LeagueSkins](https://github.com/Alban1911/LeagueSkins); champion data from [CommunityDragon](https://communitydragon.org).
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Disclaimer
+
+Custom skins change only what you see on your own screen. Using third-party tools with
+League of Legends is at your own risk. Autrex Mini is not endorsed by or affiliated with
+Riot Games. League of Legends is a trademark of Riot Games, Inc.
+
+## License
+
+[MIT](LICENSE)

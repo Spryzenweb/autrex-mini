@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Autrex Mini</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="backdrop" class="backdrop"></div>
+
+  <div class="strip">
+    <img class="strip-logo" src="logo.png" alt="" />
+    <span class="strip-title">AUTREX <b>MINI</b></span>
+    <span class="strip-version">0.1.0</span>
+    <span class="strip-gap"></span>
+    <a class="strip-link" data-url="https://autrex.app/mods">Custom skins</a>
+    <a class="strip-link discord" data-url="https://discord.com/invite/9pRAkEmu5e">
+      <svg viewBox="0 0 24 24"><path d="M8.5 15.5c-1.6 0-2.9-1.4-2.9-1.4l.3-5.2S7.3 7.6 9 7.3l.4.7a11 11 0 0 1 5.2 0l.4-.7c1.7.3 3.1 1.6 3.1 1.6l.3 5.2s-1.3 1.4-2.9 1.4l-.7-1.1" /><circle cx="9.7" cy="11.8" r=".9" /><circle cx="14.3" cy="11.8" r=".9" /><path d="M8.6 14.2c2.2 1 4.6 1 6.8 0" /></svg>
+      Discord
+    </a>
+  </div>
+
+  <div class="bar">
+    <div id="patch" class="patch"><i></i><span>Patch off</span></div>
+    <div class="bar-right">
+      <span id="gamePath" class="game-path">Looking for League of Legends…</span>
+      <button id="changePath" class="chip-btn">
+        <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
+        Game folder
+      </button>
+    </div>
+  </div>
+  <div id="pathBox" class="pathbox hidden">
+    <input id="pathInput" placeholder="C:\Riot Games\League of Legends" spellcheck="false" />
+    <button id="savePath" class="btn-amber">Save</button>
+  </div>
+
+  <main>
+    <section class="panel champs">
+      <div class="panel-head"><h2>Champions</h2><span id="champCount" class="count"></span></div>
+      <label class="search">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+        <input id="search" placeholder="Search champions" spellcheck="false" />
+      </label>
+      <ul id="champions"></ul>
+    </section>
+
+    <section class="panel stage">
+      <div id="hero" class="hero">
+        <div class="hero-text">
+          <div class="eyebrow">Autrex Mini</div>
+          <h1 id="heroName">Skins, without the hassle</h1>
+          <div id="heroTitle" class="hero-sub">Pick a champion on the left and its skins open here.</div>
+        </div>
+      </div>
+      <div id="skins" class="grid"></div>
+    </section>
+
+    <section class="panel loadout">
+      <div class="panel-head"><h2>Your loadout</h2><button id="clear" class="link">Clear</button></div>
+      <div id="picks" class="picks"></div>
+
+      <div class="mods-head">
+        <h3>Custom mods</h3>
+        <button id="addMod" class="link">+ Add</button>
+      </div>
+      <div id="mods" class="mods"></div>
+      <a class="browse" data-url="https://autrex.app/mods">
+        <svg viewBox="0 0 24 24"><path d="m12 3 1.9 4.6L18.5 9l-4.6 1.9L12 15.5l-1.9-4.6L5.5 9l4.6-1.4z" /><path d="M19 15l.8 1.9 1.9.8-1.9.8L19 20.5l-.8-2-1.9-.8 1.9-.8z" /></svg>
+        Find custom skins on autrex.app
+      </a>
+
+      <button id="apply" class="btn-amber apply">
+        <svg viewBox="0 0 24 24"><path d="M7 4v16l13-8z" /></svg>
+        <span id="applyLabel">Apply skins</span>
+      </button>
+      <button id="restore" class="btn-ghost">Restore game files</button>
+      <p class="hint">Apply before your match starts and keep Autrex Mini open: the game's own files come back when the match ends.</p>
+    </section>
+  </main>
+
+  <div id="status" class="status hidden"><i></i><span></span></div>
+  <script src="app.js"></script>
+</body>
+</html>
