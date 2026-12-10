@@ -9,6 +9,8 @@
   <a href="https://discord.com/invite/9pRAkEmu5e">Discord</a>
 </p>
 
+<p align="center"><img src="docs/screenshot.png" alt="Autrex Mini" width="900"></p>
+
 ---
 
 Autrex Mini is the skin changer from [Autrex](https://autrex.app), cut down to one
@@ -28,6 +30,12 @@ match ends.
 - Settings: window size (Compact to Extra large), Classic or Winter theme with falling snow,
   and how much disk space downloads, mods, caches and backups take (with one-click clearing)
 - Comes as an installer or a single portable `.exe`
+
+## Screenshots
+
+| Applied | Settings |
+| --- | --- |
+| <img src="docs/applied.png" alt="Skins applied" width="440"> | <img src="docs/settings.png" alt="Settings" width="440"> |
 
 ## How to use
 
