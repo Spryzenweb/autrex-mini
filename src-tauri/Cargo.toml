@@ -1,6 +1,6 @@
 [package]
 name = "autrex-mini"
-version = "0.1.0"
+version = "0.2.0"
 description = "Autrex Mini: pick a League of Legends skin and apply it, without LTK"
 license = "MIT"
 edition = "2024"
@@ -28,7 +28,7 @@ zstd = { version = "0.14", features = ["experimental"] }
 zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Dwm"] }
 
 [profile.release]
 opt-level = 3

@@ -12,18 +12,93 @@ mod wadalign;
 
 use serde_json::{json, Value};
 use skins::SkinPick;
-use std::path::PathBuf;
-use tauri::RunEvent;
+use std::path::{Path, PathBuf};
+use tauri::{LogicalSize, Manager, RunEvent, WebviewWindow};
 use wadalign::backend::{self, ApplyError};
 
 fn config_path() -> Option<PathBuf> {
     platform::mini_dir().map(|d| d.join("config.json"))
 }
 
+fn read_config() -> serde_json::Map<String, Value> {
+    config_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Writes one setting, keeping the others.
+fn save_setting(key: &str, value: Value) -> Result<(), String> {
+    let cfg = config_path().ok_or("no data folder")?;
+    if let Some(d) = cfg.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let mut c = read_config();
+    c.insert(key.into(), value);
+    std::fs::write(&cfg, Value::Object(c).to_string()).map_err(|e| e.to_string())
+}
+
 fn saved_game_dir() -> Option<PathBuf> {
-    let text = std::fs::read_to_string(config_path()?).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    platform::resolve_game_dir(v.get("gamePath")?.as_str()?)
+    platform::resolve_game_dir(read_config().get("gamePath")?.as_str()?)
+}
+
+/// Window sizes offered in Settings (the window itself is not resizable).
+const SIZES: [(&str, f64, f64); 4] = [("compact", 1100.0, 700.0), ("standard", 1280.0, 800.0), ("large", 1440.0, 900.0), ("huge", 1640.0, 1020.0)];
+
+fn window_size_name() -> String {
+    let name = read_config().get("windowSize").and_then(Value::as_str).unwrap_or("standard").to_string();
+    if SIZES.iter().any(|(n, _, _)| *n == name) { name } else { "standard".into() }
+}
+
+/// The chosen size, made smaller if the screen cannot hold it.
+fn size_window(win: &WebviewWindow) {
+    let name = window_size_name();
+    let (_, mut w, mut h) = SIZES.iter().find(|(n, _, _)| *n == name).copied().unwrap_or(SIZES[1]);
+    if let Ok(Some(mon)) = win.current_monitor() {
+        let scale = mon.scale_factor();
+        let area = mon.work_area().size;
+        let (max_w, max_h) = (area.width as f64 / scale * 0.96, area.height as f64 / scale * 0.94);
+        if w > max_w || h > max_h {
+            let k = (max_w / w).min(max_h / h);
+            w = (w * k).floor();
+            h = (h * k).floor();
+        }
+    }
+    let _ = win.set_size(LogicalSize::new(w, h));
+    let _ = win.center();
+}
+
+/// Frameless window with Windows 11's rounded corners and shadow
+/// (on Windows 10 the call does nothing and the corners stay square).
+#[cfg(target_os = "windows")]
+fn round_corners(win: &WebviewWindow) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+    let _ = win.set_shadow(true);
+    let Ok(hwnd) = win.hwnd() else { return };
+    let pref = DWMWCP_ROUND;
+    // SAFETY: the live window's handle; the value is a 4-byte DWM_WINDOW_CORNER_PREFERENCE
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd.0 as _,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &pref as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&pref) as u32,
+        );
+    }
+}
+
+/// Bytes a folder holds, its subfolders included.
+fn folder_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => folder_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
 }
 
 fn game_dir() -> Option<PathBuf> {
@@ -45,12 +120,80 @@ fn state() -> Value {
 #[tauri::command]
 fn set_game_path(path: String) -> Result<String, String> {
     let dir = platform::resolve_game_dir(&path).ok_or("League of Legends was not found in this folder (it needs Game\\DATA\\FINAL)")?;
-    let cfg = config_path().ok_or("no data folder")?;
-    if let Some(d) = cfg.parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&cfg, json!({ "gamePath": dir.to_string_lossy() }).to_string()).map_err(|e| e.to_string())?;
+    save_setting("gamePath", json!(dir.to_string_lossy()))?;
     Ok(dir.to_string_lossy().to_string())
+}
+
+/// Settings and the disk space the app's files take.
+#[tauri::command]
+async fn settings() -> Value {
+    let disk = tauri::async_runtime::spawn_blocking(|| {
+        let root = platform::mini_dir();
+        let size = |sub: &str| root.as_ref().map(|r| folder_size(&r.join(sub))).unwrap_or(0);
+        let state = backend::state_dir();
+        let build = state.as_ref().map(|d| folder_size(&d.join("index")) + folder_size(&d.join("plans"))).unwrap_or(0);
+        let wadalign = state.as_ref().map(|d| folder_size(d)).unwrap_or(0);
+        json!({
+            "skins": size("cache"),
+            "mods": size("mods"),
+            "build": build,
+            "backup": wadalign.saturating_sub(build),
+            "total": root.as_ref().map(|r| folder_size(r)).unwrap_or(0),
+            "folder": root.map(|r| r.to_string_lossy().to_string()),
+        })
+    })
+    .await
+    .unwrap_or(Value::Null);
+    json!({
+        "windowSize": window_size_name(),
+        "sizes": SIZES.iter().map(|(n, w, h)| json!({ "id": n, "width": w, "height": h })).collect::<Vec<_>>(),
+        "disk": disk,
+        "applied": backend::applied(),
+        "gameRunning": !platform::game_pids().is_empty(),
+    })
+}
+
+#[tauri::command]
+fn set_window_size(size: String) -> Result<(), String> {
+    if !SIZES.iter().any(|(n, _, _)| *n == size) {
+        return Err("unknown size".into());
+    }
+    save_setting("windowSize", json!(size))
+}
+
+/// Deletes downloaded skins ("skins") or WadAlign's placement cache ("build").
+/// Both are made again when needed; nothing is touched while a patch is in the game.
+#[tauri::command]
+async fn clear_storage(kind: String) -> Result<(), String> {
+    if backend::applied() {
+        return Err("Skins are in the game right now: restore the game files first".into());
+    }
+    let dirs: Vec<PathBuf> = match kind.as_str() {
+        "skins" => platform::mini_dir().map(|r| r.join("cache")).into_iter().collect(),
+        "build" => backend::state_dir().map(|d| vec![d.join("index"), d.join("plans")]).unwrap_or_default(),
+        _ => return Err("unknown folder".into()),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        for d in dirs {
+            if d.exists() {
+                std::fs::remove_dir_all(&d).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Starts the app again (a new window size). Not while the game is running:
+/// the skins would come out of a match.
+#[tauri::command]
+fn restart(app: tauri::AppHandle) -> Result<(), String> {
+    if !platform::game_pids().is_empty() {
+        return Err("The game is running: restart Autrex Mini after your match".into());
+    }
+    backend::shutdown();
+    app.restart()
 }
 
 #[tauri::command]
@@ -137,7 +280,29 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![state, set_game_path, apply, restore, add_mods, set_mod_enabled, remove_mod])
+        .setup(|app| {
+            if let Some(win) = app.get_webview_window("main") {
+                size_window(&win);
+                #[cfg(target_os = "windows")]
+                round_corners(&win);
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            state,
+            set_game_path,
+            apply,
+            restore,
+            add_mods,
+            set_mod_enabled,
+            remove_mod,
+            settings,
+            set_window_size,
+            clear_storage,
+            restart
+        ])
         .build(tauri::generate_context!())
         .expect("error while starting Autrex Mini")
         .run(|_, event| {

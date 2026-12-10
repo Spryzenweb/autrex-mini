@@ -5,20 +5,37 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Autrex Mini</title>
   <link rel="stylesheet" href="style.css" />
+  <script>
+    // Theme before the first paint (no flash of the other theme)
+    ;(() => {
+      const saved = localStorage.getItem('theme')
+      const m = new Date().getMonth()
+      const theme = saved || (m === 11 || m <= 1 ? 'winter' : 'classic')
+      document.documentElement.dataset.theme = theme
+    })()
+  </script>
 </head>
 <body>
   <div id="backdrop" class="backdrop"></div>
+  <canvas id="snow" class="snow" aria-hidden="true"></canvas>
 
-  <div class="strip">
-    <img class="strip-logo" src="logo.png" alt="" />
-    <span class="strip-title">AUTREX <b>MINI</b></span>
-    <span class="strip-version">0.1.0</span>
-    <span class="strip-gap"></span>
+  <div class="strip" data-tauri-drag-region>
+    <img class="strip-logo" src="logo.png" alt="" data-tauri-drag-region />
+    <span class="strip-title" data-tauri-drag-region>AUTREX <b>MINI</b></span>
+    <span id="version" class="strip-version" data-tauri-drag-region></span>
+    <span class="strip-gap" data-tauri-drag-region></span>
     <a class="strip-link" data-url="https://autrex.app/mods">Custom skins</a>
     <a class="strip-link discord" data-url="https://discord.com/invite/9pRAkEmu5e">
       <svg viewBox="0 0 24 24"><path d="M8.5 15.5c-1.6 0-2.9-1.4-2.9-1.4l.3-5.2S7.3 7.6 9 7.3l.4.7a11 11 0 0 1 5.2 0l.4-.7c1.7.3 3.1 1.6 3.1 1.6l.3 5.2s-1.3 1.4-2.9 1.4l-.7-1.1" /><circle cx="9.7" cy="11.8" r=".9" /><circle cx="14.3" cy="11.8" r=".9" /><path d="M8.6 14.2c2.2 1 4.6 1 6.8 0" /></svg>
       Discord
     </a>
+    <button id="openSettings" class="strip-btn" title="Settings">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" /></svg>
+    </button>
+    <div class="wc">
+      <button id="winMin" class="wc-btn" title="Minimize"><svg viewBox="0 0 12 12"><path d="M2 6h8" /></svg></button>
+      <button id="winClose" class="wc-btn close" title="Close"><svg viewBox="0 0 12 12"><path d="m2.5 2.5 7 7m0-7-7 7" /></svg></button>
+    </div>
   </div>
 
   <div class="bar">
@@ -79,6 +96,54 @@
       <p class="hint">Apply before your match starts and keep Autrex Mini open: the game's own files come back when the match ends.</p>
     </section>
   </main>
+
+  <div id="settings" class="sheet hidden" aria-hidden="true">
+    <div class="sheet-scrim" data-close></div>
+    <aside class="sheet-panel" role="dialog" aria-label="Settings">
+      <div class="sheet-head">
+        <h2>Settings</h2>
+        <button class="sheet-x" data-close title="Close">×</button>
+      </div>
+
+      <section class="set">
+        <h3>Theme</h3>
+        <div class="seg" id="themeSeg">
+          <button data-theme="classic"><span class="swatch classic"></span>Classic</button>
+          <button data-theme="winter"><span class="swatch winter"></span>Winter</button>
+        </div>
+        <label class="row-toggle" id="snowRow">
+          <span>Falling snow</span>
+          <button id="snowToggle" class="toggle"></button>
+        </label>
+      </section>
+
+      <section class="set">
+        <h3>Window size</h3>
+        <div id="sizes" class="sizes"></div>
+        <div id="sizeNote" class="set-note hidden">
+          <span>Autrex Mini restarts to change its size.</span>
+          <button id="restartNow" class="btn-amber small">Restart now</button>
+        </div>
+      </section>
+
+      <section class="set">
+        <h3>Storage</h3>
+        <div class="disk">
+          <div class="disk-row"><span>Skin downloads</span><b id="dSkins">…</b><button class="link" data-clear="skins">Clear</button></div>
+          <div class="disk-row"><span>Custom mods</span><b id="dMods">…</b><span></span></div>
+          <div class="disk-row"><span>Placement cache</span><b id="dBuild">…</b><button class="link" data-clear="build">Clear</button></div>
+          <div class="disk-row"><span>Game file backups</span><b id="dBackup">…</b><span></span></div>
+          <div class="disk-row total"><span>Total</span><b id="dTotal">…</b><button class="link" id="openFolder">Open folder</button></div>
+        </div>
+        <p class="set-hint">Skins are downloaded once and kept so the next Apply is quick. Clearing is safe: they are downloaded again when needed. Backups hold the game's own bytes while skins are in, and go away when the files are restored.</p>
+      </section>
+
+      <section class="set about">
+        <span>Autrex Mini <b id="aboutVersion"></b> · open source (MIT)</span>
+        <button class="link" data-url="https://github.com/Spryzenweb/autrex-mini">Source on GitHub</button>
+      </section>
+    </aside>
+  </div>
 
   <div id="status" class="status hidden"><i></i><span></span></div>
   <script src="app.js"></script>

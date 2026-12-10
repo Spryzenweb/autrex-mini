@@ -1,14 +1,27 @@
 // Autrex Mini: champion and skin data from CommunityDragon, skin files from the
 // LeagueSkins library (only the skins it has can be picked).
 
+const T = window.__TAURI__
 // Opened in a plain browser (UI work): a stand-in backend
 const invoke =
-  window.__TAURI__?.core.invoke ??
+  T?.core.invoke ??
   (async (cmd) =>
     ({
       state: { windows: true, gamePath: 'C:\\Riot Games\\League of Legends\\Game', applied: [], gameRunning: false, mods: [{ file: 'Arcade Map.fantome', name: 'Arcade Map', enabled: true }] },
       apply: { applied: ['(preview)'], failed: [] },
-      restore: false
+      restore: false,
+      settings: {
+        windowSize: 'standard',
+        sizes: [
+          { id: 'compact', width: 1100, height: 700 },
+          { id: 'standard', width: 1280, height: 800 },
+          { id: 'large', width: 1440, height: 900 },
+          { id: 'huge', width: 1640, height: 1020 }
+        ],
+        disk: { skins: 184e6, mods: 21e6, build: 9e6, backup: 0, total: 214e6, folder: 'C:\\Users\\you\\AppData\\Roaming\\autrex-mini' },
+        applied: false,
+        gameRunning: false
+      }
     })[cmd])
 
 const CDRAGON = 'https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default'
@@ -22,17 +35,28 @@ const repoPath = (championId, skinId, chromaId) => {
   return chromaId ? `skins/${champ}/${skinId}/${chromaId}/${chromaId}.fantome` : `skins/${champ}/${skinId}/${skinId}.fantome`
 }
 const CHECK = '<svg viewBox="0 0 24 24"><path d="m5 12 5 5 9-10" /></svg>'
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches
+
+/** An image that fades in once decoded (no pop-in while scrolling). */
+function fadeImg(img) {
+  if (img.complete && img.naturalWidth) img.classList.add('ready')
+  else {
+    img.addEventListener('load', () => img.classList.add('ready'), { once: true })
+    img.addEventListener('error', () => img.classList.add('ready', 'broken'), { once: true })
+  }
+  return img
+}
 
 let champions = []
 let current = null
 let library = null // Set of repo paths, null while unknown (then every skin is offered)
 const picks = new Map(JSON.parse(localStorage.getItem('picks') || '[]')) // championId -> pick
-const champCache = new Map()
+const champCache = new Map() // championId -> Promise of its data
 
 function savePicks() {
   localStorage.setItem('picks', JSON.stringify([...picks]))
   renderPicks()
-  renderChampions()
+  syncChampionTags()
 }
 
 let statusTimer = 0
@@ -45,10 +69,19 @@ function status(text, kind = 'ok') {
   if (kind !== 'busy') statusTimer = setTimeout(() => s.classList.add('hidden'), kind === 'bad' ? 9000 : 5000)
 }
 
-const openUrl = (url) =>
-  window.__TAURI__ ? invoke('plugin:opener|open_url', { url }).catch((e) => status(String(e), 'bad')) : window.open(url, '_blank')
+const openUrl = (url) => (T ? invoke('plugin:opener|open_url', { url }).catch((e) => status(String(e), 'bad')) : window.open(url, '_blank'))
 document.querySelectorAll('[data-url]').forEach((a) => (a.onclick = () => openUrl(a.dataset.url)))
 
+// ---- Window (frameless: our own strip, drag region and buttons) ----
+const win = () => T?.window.getCurrentWindow()
+$('winMin').onclick = () => win()?.minimize()
+$('winClose').onclick = () => win()?.close()
+;(T ? T.app.getVersion() : Promise.resolve('dev')).then((v) => {
+  $('version').textContent = v
+  $('aboutVersion').textContent = v
+})
+
+// ---- Custom mods ----
 let mods = []
 const enabledMods = () => mods.filter((m) => m.enabled).length
 function renderMods(list) {
@@ -87,7 +120,7 @@ function renderApplyLabel() {
 }
 
 $('addMod').onclick = async () => {
-  if (!window.__TAURI__) return
+  if (!T) return
   try {
     const chosen = await invoke('plugin:dialog|open', {
       options: { multiple: true, directory: false, title: 'Add custom mods', filters: [{ name: 'Mods', extensions: ['fantome', 'zip'] }] }
@@ -103,105 +136,183 @@ $('addMod').onclick = async () => {
 
 const inLibrary = (path) => !library || library.has(path)
 
+// ---- Champions: the list is built once; search and picks only touch what changed ----
+const champRows = new Map() // championId -> <li>
+
 async function loadChampions() {
   const list = await fetch(`${CDRAGON}/v1/champion-summary.json`).then((r) => r.json())
   // Not the special modes' copies of a champion (60103: Jade_Ahri)
   champions = list.filter((c) => c.id > 0 && c.id < 10000).sort((a, b) => a.name.localeCompare(b.name))
   $('champCount').textContent = champions.length
-  renderChampions()
-}
-
-function renderChampions() {
-  const q = $('search').value.trim().toLowerCase()
   const ul = $('champions')
-  ul.innerHTML = ''
+  const frag = document.createDocumentFragment()
   for (const c of champions) {
-    if (q && !c.name.toLowerCase().includes(q)) continue
     const li = document.createElement('li')
-    li.className = current?.id === c.id ? 'active' : ''
-    li.innerHTML = `<img loading="lazy" src="${asset(c.squarePortraitPath)}" alt="">
-      <div class="champ-text"><div class="champ-name"></div><div class="champ-sub"></div></div>`
+    li.innerHTML = `<img loading="lazy" decoding="async" src="${asset(c.squarePortraitPath)}" alt="">
+      <div class="champ-text"><div class="champ-name"></div><div class="champ-sub"></div></div><span class="picked-tag"></span>`
+    fadeImg(li.querySelector('img'))
     li.querySelector('.champ-name').textContent = c.name
     li.querySelector('.champ-sub').textContent = (c.roles || []).join(' · ')
-    const pick = picks.get(c.id)
-    if (pick) {
-      const tag = document.createElement('span')
-      tag.className = 'picked-tag'
-      tag.textContent = pick.name
-      li.appendChild(tag)
-    }
+    li.dataset.name = c.name.toLowerCase()
     li.onclick = () => openChampion(c.id)
-    ul.appendChild(li)
+    // Its skins start loading while the pointer is on its way
+    li.onpointerenter = () => champData(c.id).catch(() => {})
+    champRows.set(c.id, li)
+    frag.appendChild(li)
   }
+  ul.replaceChildren(frag)
+  syncChampionTags()
+  filterChampions()
+}
+
+function filterChampions() {
+  const q = $('search').value.trim().toLowerCase()
+  for (const li of champRows.values()) li.hidden = !!q && !li.dataset.name.includes(q)
+}
+
+function syncChampionTags() {
+  for (const [id, li] of champRows) {
+    const pick = picks.get(id)
+    const tag = li.querySelector('.picked-tag')
+    tag.textContent = pick ? pick.name : ''
+    tag.hidden = !pick
+    li.classList.toggle('active', current?.id === id)
+  }
+}
+
+function champData(id) {
+  if (!champCache.has(id)) {
+    const p = fetch(`${CDRAGON}/v1/champions/${id}.json`).then((r) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`)
+      return r.json()
+    })
+    p.catch(() => champCache.delete(id))
+    champCache.set(id, p)
+  }
+  return champCache.get(id)
 }
 
 async function openChampion(id) {
   current = champions.find((c) => c.id === id)
-  renderChampions()
-  $('skins').innerHTML = '<div class="empty">Loading…</div>'
-  if (!champCache.has(id)) {
-    champCache.set(id, await fetch(`${CDRAGON}/v1/champions/${id}.json`).then((r) => r.json()))
+  syncChampionTags()
+  const grid = $('skins')
+  if (!grid.querySelector('.card')) grid.innerHTML = '<div class="skeleton"></div>'.repeat(6)
+  grid.classList.add('loading')
+  let data
+  try {
+    data = await champData(id)
+  } catch {
+    grid.classList.remove('loading')
+    grid.innerHTML = '<div class="empty">Skins could not be loaded (no internet?)</div>'
+    return
   }
   if (current?.id !== id) return
-  const data = champCache.get(id)
+  grid.classList.remove('loading')
   const base = data.skins.find((s) => s.isBase) || data.skins[0]
   const splash = asset(base?.uncenteredSplashPath || base?.splashPath)
-  $('hero').style.backgroundImage = splash ? `url("${splash}")` : ''
-  $('backdrop').style.backgroundImage = splash ? `url("${splash}")` : ''
-  $('backdrop').classList.toggle('has-image', !!splash)
+  // Shown when the splash is decoded, so the hero swaps in one step
+  const show = () => {
+    if (current?.id !== id) return
+    $('hero').style.backgroundImage = splash ? `url("${splash}")` : ''
+    $('backdrop').style.backgroundImage = splash ? `url("${splash}")` : ''
+    $('backdrop').classList.toggle('has-image', !!splash)
+  }
+  if (splash) {
+    const pre = new Image()
+    pre.src = splash
+    pre.decode().then(show, show)
+  } else show()
   $('heroName').textContent = data.name
   $('heroTitle').textContent = data.title ? data.title[0].toUpperCase() + data.title.slice(1) : ''
   document.querySelector('.eyebrow').textContent = `${data.skins.filter((s) => !s.isBase).length} skins`
   renderSkins(data)
+  $('skins').closest('.stage').scrollTo({ top: 0, behavior: reducedMotion ? 'auto' : 'smooth' })
 }
+
+// ---- Skins: cards are built once per champion; picking only updates them ----
+let cards = [] // [{ skin, card, available }]
+let cardsFor = null
 
 function renderSkins(data) {
   const grid = $('skins')
-  grid.innerHTML = ''
-  const pick = picks.get(data.id)
+  cardsFor = data
+  cards = []
+  const frag = document.createDocumentFragment()
+  let i = 0
   for (const skin of data.skins) {
     if (skin.isBase) continue
     const available = inLibrary(repoPath(data.id, skin.id))
     const card = document.createElement('div')
-    card.className = 'card' + (pick?.skinId === skin.id ? ' selected' : '') + (available ? '' : ' missing')
+    card.className = 'card' + (available ? '' : ' missing')
+    card.style.setProperty('--i', Math.min(i++, 12))
     card.title = available ? skin.name : `${skin.name} (not in the skin library)`
-    card.innerHTML = `<img loading="lazy" src="${asset(skin.tilePath || skin.uncenteredSplashPath)}" alt="">
+    card.innerHTML = `<div class="art"><img loading="lazy" decoding="async" src="${asset(skin.tilePath || skin.uncenteredSplashPath)}" alt=""></div>
       <span class="check">${CHECK}</span><div class="name"></div>`
+    fadeImg(card.querySelector('img'))
     card.querySelector('.name').textContent = skin.name
+    const entry = { skin, card, available }
     card.onclick = () => {
-      if (!available) return
+      if (!entry.available) return
+      const pick = picks.get(data.id)
       if (pick?.skinId === skin.id && !pick.chromaId) picks.delete(data.id)
       else picks.set(data.id, { championId: data.id, champion: data.name, skinId: skin.id, chromaId: null, name: skin.name })
       savePicks()
-      renderSkins(data)
+      syncCards()
     }
-    if (pick?.skinId === skin.id && skin.chromas?.length) {
-      const row = document.createElement('div')
+    cards.push(entry)
+    frag.appendChild(card)
+  }
+  if (!cards.length) grid.innerHTML = '<div class="empty">No skins</div>'
+  else grid.replaceChildren(frag)
+  syncCards()
+}
+
+function syncCards() {
+  const data = cardsFor
+  if (!data) return
+  const pick = picks.get(data.id)
+  for (const entry of cards) {
+    const { skin, card } = entry
+    // The library's list may arrive after the cards were made
+    entry.available = inLibrary(repoPath(data.id, skin.id))
+    card.title = entry.available ? skin.name : `${skin.name} (not in the skin library)`
+    const selected = pick?.skinId === skin.id
+    card.classList.toggle('selected', selected)
+    card.classList.toggle('missing', !entry.available)
+    let row = card.querySelector('.chromas')
+    if (!selected || !skin.chromas?.length) {
+      row?.remove()
+      continue
+    }
+    if (!row) {
+      row = document.createElement('div')
       row.className = 'chromas'
       for (const ch of skin.chromas) {
         const ok = inLibrary(repoPath(data.id, skin.id, ch.id))
         const dot = document.createElement('span')
         const [a, b] = ch.colors?.length ? [ch.colors[0], ch.colors[1] || ch.colors[0]] : ['#888', '#888']
-        dot.className = 'chroma' + (pick.chromaId === ch.id ? ' selected' : '') + (ok ? '' : ' missing')
+        dot.className = 'chroma' + (ok ? '' : ' missing')
+        dot.dataset.id = ch.id
         dot.style.background = `linear-gradient(135deg, ${a} 50%, ${b} 50%)`
         dot.title = ch.name
         dot.onclick = (e) => {
           e.stopPropagation()
           if (!ok) return
-          const chromaId = pick.chromaId === ch.id ? null : ch.id
-          picks.set(data.id, { ...pick, chromaId, name: chromaId ? ch.name : skin.name })
+          const p = picks.get(data.id)
+          const chromaId = p.chromaId === ch.id ? null : ch.id
+          picks.set(data.id, { ...p, chromaId, name: chromaId ? ch.name : skin.name })
           savePicks()
-          renderSkins(data)
+          syncCards()
         }
         row.appendChild(dot)
       }
       card.appendChild(row)
     }
-    grid.appendChild(card)
+    for (const dot of row.children) dot.classList.toggle('selected', Number(dot.dataset.id) === pick.chromaId)
   }
-  if (!grid.children.length) grid.innerHTML = '<div class="empty">No skins</div>'
 }
 
+// ---- Loadout ----
 function renderPicks() {
   const box = $('picks')
   box.innerHTML = ''
@@ -215,12 +326,14 @@ function renderPicks() {
     el.className = 'pick'
     el.innerHTML = `<img src="${icon(id)}" alt=""><div class="pick-text"><div class="pick-name"></div><div class="pick-sub"></div></div>
       <button class="x" title="Remove">×</button>`
+    fadeImg(el.querySelector('img'))
     el.querySelector('.pick-name').textContent = p.name
     el.querySelector('.pick-sub').textContent = p.champion || champions.find((c) => c.id === id)?.name || ''
+    el.querySelector('.pick-text').onclick = () => openChampion(id)
     el.querySelector('.x').onclick = () => {
       picks.delete(id)
       savePicks()
-      if (current?.id === id && champCache.has(id)) renderSkins(champCache.get(id))
+      if (cardsFor?.id === id) syncCards()
     }
     box.appendChild(el)
   }
@@ -234,6 +347,7 @@ function setPatch(applied) {
 async function refreshState() {
   const s = await invoke('state')
   $('gamePath').textContent = s.gamePath || 'League of Legends not found: set its folder'
+  $('gamePath').title = s.gamePath || ''
   $('gamePath').className = s.gamePath ? 'game-path' : 'game-path bad'
   setPatch(s.applied)
   renderMods(s.mods || [])
@@ -241,7 +355,16 @@ async function refreshState() {
   return s
 }
 
-$('search').oninput = renderChampions
+let searchTimer = 0
+$('search').oninput = () => {
+  clearTimeout(searchTimer)
+  searchTimer = setTimeout(filterChampions, 40)
+}
+$('search').onkeydown = (e) => {
+  if (e.key !== 'Enter') return
+  const first = [...champRows.entries()].find(([, li]) => !li.hidden)
+  if (first) openChampion(first[0])
+}
 $('changePath').onclick = () => $('pathBox').classList.toggle('hidden')
 $('savePath').onclick = async () => {
   try {
@@ -256,11 +379,12 @@ $('savePath').onclick = async () => {
 $('clear').onclick = () => {
   picks.clear()
   savePicks()
-  if (current && champCache.has(current.id)) renderSkins(champCache.get(current.id))
+  syncCards()
 }
 $('apply').onclick = async () => {
   if (!picks.size && !enabledMods()) return status('Pick a skin or turn on a custom mod', 'bad')
   $('apply').disabled = true
+  $('apply').classList.add('working')
   status('Downloading and applying…', 'busy')
   try {
     const r = await invoke('apply', { picks: [...picks.values()] })
@@ -270,6 +394,7 @@ $('apply').onclick = async () => {
     status(String(e), 'bad')
   } finally {
     $('apply').disabled = false
+    $('apply').classList.remove('working')
   }
 }
 $('restore').onclick = async () => {
@@ -282,6 +407,177 @@ $('restore').onclick = async () => {
   }
 }
 
+// ---- Theme and snow ----
+const theme = () => document.documentElement.dataset.theme
+function setTheme(t) {
+  document.documentElement.dataset.theme = t
+  localStorage.setItem('theme', t)
+  syncSettingsTheme()
+  snow.update()
+}
+const snowOn = () => localStorage.getItem('snow') !== 'off'
+
+const snow = (() => {
+  const canvas = $('snow')
+  const ctx = canvas.getContext('2d')
+  let flakes = []
+  let raf = 0
+  let last = 0
+  const resize = () => {
+    const dpr = Math.min(devicePixelRatio || 1, 2)
+    canvas.width = innerWidth * dpr
+    canvas.height = innerHeight * dpr
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    const n = Math.round((innerWidth * innerHeight) / 22000)
+    flakes = Array.from({ length: n }, () => ({
+      x: Math.random() * innerWidth,
+      y: Math.random() * innerHeight,
+      r: 0.6 + Math.random() * 1.9,
+      s: 12 + Math.random() * 30, // px per second
+      w: Math.random() * Math.PI * 2,
+      o: 0.25 + Math.random() * 0.5
+    }))
+  }
+  const frame = (t) => {
+    const dt = Math.min(0.05, (t - (last || t)) / 1000)
+    last = t
+    ctx.clearRect(0, 0, innerWidth, innerHeight)
+    for (const f of flakes) {
+      f.y += f.s * dt
+      f.w += dt * 0.8
+      f.x += Math.sin(f.w) * 8 * dt
+      if (f.y > innerHeight + 4) {
+        f.y = -4
+        f.x = Math.random() * innerWidth
+      }
+      ctx.globalAlpha = f.o
+      ctx.beginPath()
+      ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2)
+      ctx.fill()
+    }
+    raf = requestAnimationFrame(frame)
+  }
+  const running = () => theme() === 'winter' && snowOn() && !reducedMotion && !document.hidden
+  const update = () => {
+    cancelAnimationFrame(raf)
+    raf = 0
+    last = 0
+    const on = running()
+    canvas.classList.toggle('on', on)
+    if (!on) return ctx.clearRect(0, 0, canvas.width, canvas.height)
+    if (!flakes.length) resize()
+    ctx.fillStyle = '#ffffff'
+    raf = requestAnimationFrame(frame)
+  }
+  addEventListener('resize', () => {
+    resize()
+    ctx.fillStyle = '#ffffff'
+  })
+  document.addEventListener('visibilitychange', update)
+  return { update }
+})()
+
+// ---- Settings ----
+const fmtBytes = (n) => {
+  if (!n) return '0 MB'
+  if (n < 1e6) return `${Math.max(1, Math.round(n / 1e3))} KB`
+  if (n < 1e9) return `${(n / 1e6).toFixed(n < 1e8 ? 1 : 0)} MB`
+  return `${(n / 1e9).toFixed(2)} GB`
+}
+const SIZE_NAMES = { compact: 'Compact', standard: 'Standard', large: 'Large', huge: 'Extra large' }
+let startSize = null
+
+function syncSettingsTheme() {
+  for (const b of $('themeSeg').children) b.classList.toggle('on', b.dataset.theme === theme())
+  $('snowToggle').classList.toggle('on', snowOn())
+  $('snowRow').classList.toggle('hidden', theme() !== 'winter')
+}
+
+async function loadSettings() {
+  const s = await invoke('settings')
+  startSize ??= s.windowSize
+  const box = $('sizes')
+  box.innerHTML = ''
+  for (const z of s.sizes) {
+    const b = document.createElement('button')
+    b.className = 'size' + (z.id === s.windowSize ? ' on' : '')
+    const k = 34 / 1640
+    b.innerHTML = `<span class="size-shape" style="width:${Math.round(z.width * k)}px;height:${Math.round(z.height * k)}px"></span>
+      <span class="size-name">${SIZE_NAMES[z.id] || z.id}</span><span class="size-dim">${z.width} × ${z.height}</span>`
+    b.onclick = async () => {
+      try {
+        await invoke('set_window_size', { size: z.id })
+        await loadSettings()
+      } catch (e) {
+        status(String(e), 'bad')
+      }
+    }
+    box.appendChild(b)
+  }
+  $('sizeNote').classList.toggle('hidden', s.windowSize === startSize)
+  $('restartNow').disabled = s.gameRunning
+  $('restartNow').title = s.gameRunning ? 'Restart after your match' : ''
+  const d = s.disk || {}
+  $('dSkins').textContent = fmtBytes(d.skins)
+  $('dMods').textContent = fmtBytes(d.mods)
+  $('dBuild').textContent = fmtBytes(d.build)
+  $('dBackup').textContent = fmtBytes(d.backup)
+  $('dTotal').textContent = fmtBytes(d.total)
+  document.querySelectorAll('[data-clear]').forEach((b) => (b.disabled = s.applied))
+  $('openFolder').dataset.path = d.folder || ''
+}
+
+function openSettings() {
+  syncSettingsTheme()
+  $('settings').classList.remove('hidden')
+  requestAnimationFrame(() => $('settings').classList.add('open'))
+  $('settings').setAttribute('aria-hidden', 'false')
+  loadSettings().catch((e) => status(String(e), 'bad'))
+}
+function closeSettings() {
+  const el = $('settings')
+  el.classList.remove('open')
+  el.setAttribute('aria-hidden', 'true')
+  setTimeout(() => !el.classList.contains('open') && el.classList.add('hidden'), 220)
+}
+$('openSettings').onclick = openSettings
+document.querySelectorAll('#settings [data-close]').forEach((b) => (b.onclick = closeSettings))
+addEventListener('keydown', (e) => e.key === 'Escape' && closeSettings())
+for (const b of $('themeSeg').children) b.onclick = () => setTheme(b.dataset.theme)
+$('snowToggle').onclick = (e) => {
+  e.preventDefault()
+  localStorage.setItem('snow', snowOn() ? 'off' : 'on')
+  syncSettingsTheme()
+  snow.update()
+}
+$('restartNow').onclick = async () => {
+  try {
+    const s = await invoke('settings')
+    if (s.applied && !confirm('Skins are in the game files now. Restarting takes them out; press Apply again after. Restart?')) return
+    await invoke('restart')
+  } catch (e) {
+    status(String(e), 'bad')
+  }
+}
+document.querySelectorAll('[data-clear]').forEach(
+  (b) =>
+    (b.onclick = async () => {
+      try {
+        await invoke('clear_storage', { kind: b.dataset.clear })
+        await loadSettings()
+        status('Cleared')
+      } catch (e) {
+        status(String(e), 'bad')
+      }
+    })
+)
+$('openFolder').onclick = () => {
+  const path = $('openFolder').dataset.path
+  if (T && path) invoke('plugin:opener|open_path', { path }).catch((e) => status(String(e), 'bad'))
+}
+
+syncSettingsTheme()
+snow.update()
 renderPicks()
 refreshState()
 loadChampions().catch(() => status('Champion list could not be loaded (no internet?)', 'bad'))
@@ -289,6 +585,6 @@ fetch(MANIFEST)
   .then((r) => r.json())
   .then((m) => {
     library = new Set(m.files.map((f) => f[0]))
-    if (current && champCache.has(current.id)) renderSkins(champCache.get(current.id))
+    syncCards()
   })
   .catch(() => {})

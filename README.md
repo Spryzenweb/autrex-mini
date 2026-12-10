@@ -24,6 +24,9 @@ match ends.
 - One click to put the game files back
 - Skin packages downloaded once and cached, checked against the library's hashes
 - Repeat builds in a second or two (placement plans are cached per game version)
+- Settings: window size (Compact to Extra large), Classic or Winter theme with falling snow,
+  and how much disk space downloads, mods, caches and backups take (with one-click clearing)
+- Comes as an installer or a single portable `.exe`
 
 ## How to use
 
@@ -52,7 +55,7 @@ builds it on GitHub Actions and attaches it to a release.
 | Path | What it is |
 | --- | --- |
 | `ui/` | The whole interface: plain HTML, CSS and JavaScript, no build step |
-| `src-tauri/src/lib.rs` | Commands the UI calls: state, apply, restore, custom mods |
+| `src-tauri/src/lib.rs` | Commands the UI calls: state, apply, restore, custom mods, settings, window |
 | `src-tauri/src/skins.rs` | Downloads skins from LeagueSkins, checked against its manifest |
 | `src-tauri/src/custom_mods.rs` | The user's own mods |
 | `src-tauri/src/wadalign/` | The injector: WAD patching, BIN/GameData edits, placement plans, restore |
