@@ -227,7 +227,53 @@ img.ready, .strip-logo { opacity: 1; }
 .btn-amber:hover:not(:disabled) { background: var(--amber-bright); box-shadow: 0 8px 24px rgb(240 168 104 / 0.25); }
 .btn-amber svg { width: 17px; height: 17px; }
 .btn-amber.small { padding: 7px 12px; font-size: 13.5px; border-radius: 9px; }
+.apply { position: relative; overflow: hidden; }
 .apply.working svg { animation: pulse 0.9s infinite; }
+.apply-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; opacity: 0; }
+.apply.working .apply-progress { opacity: 1; background: linear-gradient(90deg, transparent, rgba(0, 0, 0, 0.45), transparent) 0 0 / 40% 100% no-repeat; animation: sweep 1.1s var(--ease) infinite; }
+.apply.working:disabled { opacity: 1; cursor: progress; }
+.apply.shake { animation: shake 0.45s; }
+@keyframes sweep { from { background-position: -40% 0; } to { background-position: 140% 0; } }
+@keyframes shake { 20%, 60% { transform: translateX(-5px); } 40%, 80% { transform: translateX(5px); } }
+.patch.fresh i { animation: ping 1.2s var(--ease) 3; }
+@keyframes ping { 0% { box-shadow: 0 0 0 0 rgba(79, 209, 139, 0.7); } 100% { box-shadow: 0 0 0 12px rgba(79, 209, 139, 0); } }
+
+/* "Applied" card */
+.applied { position: fixed; inset: 38px 0 0 0; z-index: 25; display: grid; place-items: center; background: rgba(4, 5, 10, 0.6); opacity: 0; transition: opacity 0.2s var(--ease); }
+.applied.open { opacity: 1; }
+.applied-card {
+  width: 440px; max-width: 92vw; padding: 28px 28px 22px; border-radius: 22px; text-align: center;
+  background: var(--panel-solid); border: 1px solid var(--line-strong); box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55);
+  transform: translateY(14px) scale(0.96); transition: transform 0.32s cubic-bezier(0.2, 1.4, 0.4, 1);
+}
+.applied.open .applied-card { transform: none; }
+.applied-check { width: 72px; height: 72px; stroke: var(--sage); stroke-width: 3; fill: none; }
+.applied-check circle { stroke-dasharray: 145; stroke-dashoffset: 145; fill: var(--sage-ghost); }
+.applied-check path { stroke-dasharray: 40; stroke-dashoffset: 40; stroke-width: 3.6; }
+.applied.open .applied-check circle { animation: draw 0.5s var(--ease) 0.08s forwards; }
+.applied.open .applied-check path { animation: draw 0.35s var(--ease) 0.48s forwards; }
+.applied.open .applied-check { animation: pop 0.4s var(--ease) 0.75s; }
+.applied.partial .applied-check { stroke: var(--amber); }
+.applied.partial .applied-check circle { fill: var(--amber-ghost); }
+@keyframes draw { to { stroke-dashoffset: 0; } }
+@keyframes pop { 50% { transform: scale(1.1); } }
+.applied-card h2 { margin: 12px 0 4px; font: 700 26px var(--display); letter-spacing: -0.01em; }
+.applied-sub { margin: 0; color: var(--muted); font-size: 13.5px; }
+.applied-list { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 16px 0 4px; }
+.applied-chip {
+  display: flex; align-items: center; gap: 8px; padding: 5px 12px 5px 5px; border-radius: 999px;
+  background: var(--sunken); border: 1px solid var(--line); font: 600 13px var(--display);
+  opacity: 0; transform: translateY(6px);
+}
+.applied.open .applied-chip { animation: rise-in 0.3s var(--ease) forwards; animation-delay: calc(0.55s + var(--i) * 70ms); }
+@keyframes rise-in { to { opacity: 1; transform: none; } }
+.applied-chip img { width: 26px; height: 26px; border-radius: 50%; }
+.applied-chip .mod-dot { width: 26px; height: 26px; border-radius: 50%; background: var(--amber-ghost); border: 1px dashed var(--amber); }
+.applied-left { margin-top: 10px; padding: 8px 12px; border-radius: 10px; background: var(--rose-ghost); color: var(--rose); font-size: 12.5px; text-align: left; }
+.applied-steps { display: flex; flex-direction: column; gap: 8px; margin: 18px 0 20px; text-align: left; }
+.applied-steps div { display: flex; align-items: center; gap: 10px; font-size: 13.5px; color: var(--muted); }
+.applied-steps b { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font: 700 12px var(--display); background: var(--amber-ghost); color: var(--amber); }
+.applied-card .btn-amber { width: 100%; }
 .apply { margin: 16px 14px 0; flex: none; }
 .btn-ghost {
   margin: 10px 14px 0; padding: 10px 16px; border-radius: 10px; border: 1px solid var(--line);

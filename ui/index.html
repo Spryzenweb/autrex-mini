@@ -91,6 +91,7 @@
       <button id="apply" class="btn-amber apply">
         <svg viewBox="0 0 24 24"><path d="M7 4v16l13-8z" /></svg>
         <span id="applyLabel">Apply skins</span>
+        <span class="apply-progress"></span>
       </button>
       <button id="restore" class="btn-ghost">Restore game files</button>
       <p class="hint">Apply before your match starts and keep Autrex Mini open: the game's own files come back when the match ends.</p>
@@ -143,6 +144,22 @@
         <button class="link" data-url="https://github.com/Spryzenweb/autrex-mini">Source on GitHub</button>
       </section>
     </aside>
+  </div>
+
+  <div id="applied" class="applied hidden" role="alertdialog" aria-live="assertive" aria-labelledby="appliedTitle">
+    <div class="applied-card">
+      <svg class="applied-check" viewBox="0 0 52 52"><circle cx="26" cy="26" r="23" /><path d="m15 27 7.5 7.5L38 19" /></svg>
+      <h2 id="appliedTitle">Skins applied</h2>
+      <p id="appliedSub" class="applied-sub"></p>
+      <div id="appliedList" class="applied-list"></div>
+      <div id="appliedLeft" class="applied-left hidden"></div>
+      <div class="applied-steps">
+        <div><b>1</b>Start your match as usual</div>
+        <div><b>2</b>Keep Autrex Mini open until it ends</div>
+        <div><b>3</b>The game's own files come back by themselves</div>
+      </div>
+      <button id="appliedOk" class="btn-amber">Got it</button>
+    </div>
   </div>
 
   <div id="status" class="status hidden"><i></i><span></span></div>

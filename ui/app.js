@@ -8,7 +8,7 @@ const invoke =
   (async (cmd) =>
     ({
       state: { windows: true, gamePath: 'C:\\Riot Games\\League of Legends\\Game', applied: [], gameRunning: false, mods: [{ file: 'Arcade Map.fantome', name: 'Arcade Map', enabled: true }] },
-      apply: { applied: ['(preview)'], failed: [] },
+      apply: await new Promise((ok) => setTimeout(() => ok({ applied: ['Cyber Pop Akshan', 'Arcade Map'], failed: [] }), 2200)),
       restore: false,
       settings: {
         windowSize: 'standard',
@@ -339,8 +339,8 @@ function renderPicks() {
   }
 }
 
-function setPatch(applied) {
-  $('patch').className = applied.length ? 'patch on' : 'patch'
+function setPatch(applied, fresh = false) {
+  $('patch').className = applied.length ? 'patch on' + (fresh ? ' fresh' : '') : 'patch'
   $('patch').querySelector('span').textContent = applied.length ? `Patch on · ${applied.length} skin${applied.length > 1 ? 's' : ''}` : 'Patch off'
 }
 
@@ -381,22 +381,68 @@ $('clear').onclick = () => {
   savePicks()
   syncCards()
 }
+let applyStage = 0
 $('apply').onclick = async () => {
   if (!picks.size && !enabledMods()) return status('Pick a skin or turn on a custom mod', 'bad')
-  $('apply').disabled = true
-  $('apply').classList.add('working')
-  status('Downloading and applying…', 'busy')
+  const btn = $('apply')
+  btn.disabled = true
+  btn.classList.add('working')
+  $('applyLabel').textContent = 'Downloading skins…'
+  // The backend says nothing until it is done: the second stage is shown after a moment
+  clearTimeout(applyStage)
+  applyStage = setTimeout(() => ($('applyLabel').textContent = 'Writing into the game files…'), 1400)
+  $('status').classList.add('hidden')
   try {
     const r = await invoke('apply', { picks: [...picks.values()] })
-    setPatch(r.applied)
-    status(r.failed.length ? `Applied ${r.applied.length} · left out: ${r.failed.join('; ')}` : `Applied ${r.applied.length} package${r.applied.length > 1 ? 's' : ''}`, r.failed.length ? 'busy' : 'ok')
+    setPatch(r.applied, true)
+    showApplied(r)
   } catch (e) {
     status(String(e), 'bad')
+    btn.classList.add('shake')
+    setTimeout(() => btn.classList.remove('shake'), 500)
   } finally {
-    $('apply').disabled = false
-    $('apply').classList.remove('working')
+    clearTimeout(applyStage)
+    btn.disabled = false
+    btn.classList.remove('working')
+    renderApplyLabel()
   }
 }
+
+/** The big "done" card: what went in, what was left out, what to do next. */
+function showApplied(r) {
+  const list = $('appliedList')
+  list.innerHTML = ''
+  const byName = new Map([...picks.values()].map((p) => [p.name, p]))
+  r.applied.forEach((name, i) => {
+    const chip = document.createElement('div')
+    chip.className = 'applied-chip'
+    chip.style.setProperty('--i', i)
+    const p = byName.get(name)
+    chip.innerHTML = p ? `<img src="${icon(p.championId)}" alt="">` : '<span class="mod-dot"></span>'
+    if (p) fadeImg(chip.querySelector('img'))
+    chip.append(document.createTextNode(name))
+    list.appendChild(chip)
+  })
+  const n = r.applied.length
+  $('appliedTitle').textContent = r.failed.length ? `${n} of ${n + r.failed.length} applied` : n === 1 ? 'Skin applied' : 'Skins applied'
+  $('appliedSub').textContent = `${n} package${n === 1 ? ' is' : 's are'} now in the game files. You'll see ${n === 1 ? 'it' : 'them'} in your next match.`
+  $('appliedLeft').classList.toggle('hidden', !r.failed.length)
+  $('appliedLeft').textContent = r.failed.length ? `Left out: ${r.failed.join('; ')}` : ''
+  const el = $('applied')
+  el.classList.toggle('partial', !!r.failed.length)
+  el.classList.remove('hidden')
+  requestAnimationFrame(() => el.classList.add('open'))
+  $('appliedOk').focus()
+}
+function hideApplied() {
+  const el = $('applied')
+  el.classList.remove('open')
+  setTimeout(() => !el.classList.contains('open') && el.classList.add('hidden'), 220)
+}
+$('appliedOk').onclick = hideApplied
+$('applied').onclick = (e) => e.target === $('applied') && hideApplied()
+addEventListener('keydown', (e) => e.key === 'Escape' && hideApplied())
+
 $('restore').onclick = async () => {
   try {
     const still = await invoke('restore')

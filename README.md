@@ -22,6 +22,7 @@ match ends.
 - Every champion and skin, chromas included (skins the library does not have are greyed out)
 - Your own custom mods: `.fantome` and `.zip` skins, maps, fonts and HUD mods, each with an on/off switch
 - One click to put the game files back
+- A clear "applied" card after each Apply: what went in, what was left out, what to do next
 - Skin packages downloaded once and cached, checked against the library's hashes
 - Repeat builds in a second or two (placement plans are cached per game version)
 - Settings: window size (Compact to Extra large), Classic or Winter theme with falling snow,
