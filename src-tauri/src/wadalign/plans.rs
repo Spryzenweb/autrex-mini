@@ -21,6 +21,11 @@ const MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 const DISK_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 /// Yerleştirme kurallarının sürümü: kurallar değişince eski planlar kullanılmaz
 pub const RULES: u32 = 12;
+/// Kostüm kurallarının kendi sürümü, indirilen kostüm paketleri için (adı
+/// kostüm/kroma kimliği olanlar): değişince yalnız onların yerleşimleri
+/// yeniden yapılır. 2: 0.1–0.2 sürümleri bazılarını genel mod kurallarıyla
+/// yerleştirmişti (Viego, Jinx...); o yerleşimler kullanılmaz
+pub const SKIN_RULES: u32 = 2;
 /// Bir paketin kendi yerleşiminden başka (başka paketlerin çevresinde, ya da
 /// haritanın BIN'ini düzenleyerek) sakladığı yerleşim sayısı
 pub const VARIANTS: usize = 4;
@@ -101,7 +106,12 @@ pub fn game_version(final_dir: &Path) -> String {
 pub fn package_key(path: &Path, map_id: Option<i64>) -> Option<String> {
     let m = std::fs::metadata(path).ok()?;
     let map = map_id.map(|m| m.to_string()).unwrap_or_else(|| "None".into());
-    Some(sha1_hex(&format!("{}|{}|{map}|rules{RULES}", m.len(), mtime_ns(&m)), 24))
+    let mut text = format!("{}|{}|{map}|rules{RULES}", m.len(), mtime_ns(&m));
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit()) {
+        text.push_str(&format!("|skin{SKIN_RULES}"));
+    }
+    Some(sha1_hex(&text, 24))
 }
 
 /// Paketin kendi yerleşiminden (*key*) başka yerleşimlerinin anahtarları, haritanın

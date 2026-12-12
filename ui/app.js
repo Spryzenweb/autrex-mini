@@ -7,9 +7,10 @@ const invoke =
   T?.core.invoke ??
   (async (cmd) =>
     ({
-      state: { windows: true, gamePath: 'C:\\Riot Games\\League of Legends\\Game', applied: [], gameRunning: false, mods: [{ file: 'Arcade Map.fantome', name: 'Arcade Map', enabled: true }] },
-      apply: await new Promise((ok) => setTimeout(() => ok({ applied: ['Cyber Pop Akshan', 'Arcade Map'], failed: [] }), 2200)),
+      state: { windows: true, gamePath: 'C:\\Riot Games\\League of Legends\\Game', applied: [], gameRunning: false, othersDefault: true, mods: [{ file: 'Arcade Map.fantome', name: 'Arcade Map', enabled: true }] },
+      apply: await new Promise((ok) => setTimeout(() => ok({ applied: ['Cyber Pop Akshan', 'Arcade Map'], failed: [], othersDefault: { placed: 172, total: 172 } }), 2200)),
       restore: false,
+      set_others_default: null,
       settings: {
         windowSize: 'standard',
         sizes: [
@@ -116,7 +117,31 @@ function renderMods(list) {
 
 function renderApplyLabel() {
   const n = picks.size + enabledMods()
-  $('applyLabel').textContent = n ? `Apply ${picks.size} skin${picks.size === 1 ? '' : 's'}${enabledMods() ? ` + ${enabledMods()} mod${enabledMods() > 1 ? 's' : ''}` : ''}` : 'Apply skins'
+  $('applyLabel').textContent = n
+    ? `Apply ${picks.size} skin${picks.size === 1 ? '' : 's'}${enabledMods() ? ` + ${enabledMods()} mod${enabledMods() > 1 ? 's' : ''}` : ''}`
+    : othersDefault
+      ? 'Apply default skins'
+      : 'Apply skins'
+}
+
+/** "Everyone else on default skins" (kept by the app, applied with the rest). */
+let othersDefault = false
+function renderOthers() {
+  $('othersToggle').classList.toggle('on', othersDefault)
+  $('othersRow').classList.toggle('on', othersDefault)
+  renderApplyLabel()
+}
+$('othersToggle').onclick = async () => {
+  othersDefault = !othersDefault
+  renderOthers()
+  try {
+    await invoke('set_others_default', { on: othersDefault })
+    status(othersDefault ? 'Everyone else will show default skins after your next Apply' : 'Other players keep their skins after your next Apply', 'ok')
+  } catch (e) {
+    othersDefault = !othersDefault
+    renderOthers()
+    status(String(e), 'bad')
+  }
 }
 
 $('addMod').onclick = async () => {
@@ -350,7 +375,9 @@ async function refreshState() {
   $('gamePath').title = s.gamePath || ''
   $('gamePath').className = s.gamePath ? 'game-path' : 'game-path bad'
   setPatch(s.applied)
+  othersDefault = !!s.othersDefault
   renderMods(s.mods || [])
+  renderOthers()
   if (!s.windows) status('Skins are applied on Windows only', 'bad')
   return s
 }
@@ -383,7 +410,7 @@ $('clear').onclick = () => {
 }
 let applyStage = 0
 $('apply').onclick = async () => {
-  if (!picks.size && !enabledMods()) return status('Pick a skin or turn on a custom mod', 'bad')
+  if (!picks.size && !enabledMods() && !othersDefault) return status('Pick a skin or turn on a custom mod', 'bad')
   const btn = $('apply')
   btn.disabled = true
   btn.classList.add('working')
@@ -423,9 +450,20 @@ function showApplied(r) {
     chip.append(document.createTextNode(name))
     list.appendChild(chip)
   })
+  if (r.othersDefault) {
+    const chip = document.createElement('div')
+    chip.className = 'applied-chip others-chip'
+    chip.style.setProperty('--i', r.applied.length)
+    chip.innerHTML = '<span class="mod-dot"></span>'
+    chip.append(document.createTextNode(`Everyone else on default skins · ${r.othersDefault.placed} champions`))
+    list.appendChild(chip)
+  }
   const n = r.applied.length
   $('appliedTitle').textContent = r.failed.length ? `${n} of ${n + r.failed.length} applied` : n === 1 ? 'Skin applied' : 'Skins applied'
-  $('appliedSub').textContent = `${n} package${n === 1 ? ' is' : 's are'} now in the game files. You'll see ${n === 1 ? 'it' : 'them'} in your next match.`
+  $('appliedSub').textContent = n
+    ? `${n} package${n === 1 ? ' is' : 's are'} now in the game files. You'll see ${n === 1 ? 'it' : 'them'} in your next match.`
+    : 'Other players will show their default skins in your next match.'
+  if (!n && !r.failed.length) $('appliedTitle').textContent = 'Default skins applied'
   $('appliedLeft').classList.toggle('hidden', !r.failed.length)
   $('appliedLeft').textContent = r.failed.length ? `Left out: ${r.failed.join('; ')}` : ''
   const el = $('applied')

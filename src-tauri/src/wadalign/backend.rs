@@ -99,14 +99,7 @@ fn key_of(packages: &[PathBuf], map_id: Option<i64>) -> Option<Key> {
 
 /// Açık oyun süreçleri (pid, açılış ms), bu seçimden önce açılıp arkada kalanlar hariç.
 fn game_pids() -> Vec<u32> {
-    #[cfg(target_os = "windows")]
-    {
-        crate::platform::game_pids()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Vec::new()
-    }
+    crate::platform::game_pids()
 }
 
 fn game_runs() -> bool {
@@ -412,6 +405,43 @@ pub fn restore(final_dir: Option<&Path>) {
     }
     eprintln!("[WADALIGN] Oyun hâlâ açık: kostüm oyun kapanınca çıkarılacak");
     spawn_exit_watch(pids, final_dir.map(Path::to_path_buf));
+}
+
+/// In the background: makes and keeps the placements (plans) of *packages*,
+/// writing nothing, so a later apply finds them ready. A new apply, the game
+/// starting or the app closing stops it (it goes on another time).
+/// The number of packages placed.
+pub fn warm_plans(final_dir: &Path, packages: &[PathBuf]) -> usize {
+    if CLOSING.load(Ordering::SeqCst) || applied() || game_runs() {
+        return 0;
+    }
+    let ticket = PREPARE_GEN.load(Ordering::SeqCst);
+    let _g = lock_files();
+    let stale = move || PREPARE_GEN.load(Ordering::SeqCst) != ticket || CLOSING.load(Ordering::SeqCst);
+    if stale() || applied() || game_runs() {
+        return 0;
+    }
+    let cancelled: Check = Arc::new(move || stale() || game_runs());
+    let t0 = Instant::now();
+    let mut done = 0;
+    for p in packages {
+        // Each package alone: its own placement is the one kept and used first
+        let r = PatchBuilder::new(final_dir, None, Some(cancelled.clone())).and_then(|mut b| {
+            b.set_index_dir(state_dir().map(|d| d.join("index")));
+            b.set_plan_dir(state_dir().map(|d| d.join("plans")));
+            b.add(p)
+        });
+        match r {
+            Ok(()) => done += 1,
+            Err(BuildError::Cancelled) => {
+                eprintln!("[WADALIGN] Background placement stopped after {done} packages");
+                return done;
+            }
+            Err(e) => eprintln!("[WADALIGN] {}: {e}", p.display()),
+        }
+    }
+    eprintln!("[WADALIGN] Placed ahead: {done} packages ({:.1} s)", t0.elapsed().as_secs_f32());
+    done
 }
 
 pub fn applied() -> bool {

@@ -5,6 +5,7 @@
 //! the game closes, when "Restore" is pressed, or at the next start.
 
 mod custom_mods;
+mod default_skins;
 mod platform;
 mod skins;
 #[allow(dead_code)]
@@ -15,6 +16,9 @@ use skins::SkinPick;
 use std::path::{Path, PathBuf};
 use tauri::{LogicalSize, Manager, RunEvent, WebviewWindow};
 use wadalign::backend::{self, ApplyError};
+
+/// Platforms skins are applied on.
+const SUPPORTED: bool = cfg!(target_os = "windows");
 
 fn config_path() -> Option<PathBuf> {
     platform::mini_dir().map(|d| d.join("config.json"))
@@ -105,15 +109,54 @@ fn game_dir() -> Option<PathBuf> {
     saved_game_dir().or_else(platform::detect_game_dir)
 }
 
+/// "Everyone else on default skins" (default_skins.rs).
+fn others_default() -> bool {
+    read_config().get("othersDefault").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn default_skins_root() -> Option<PathBuf> {
+    platform::mini_dir().map(|d| d.join("default-skins"))
+}
+
+/// The default-skin packages, placed ahead in the background (once per game
+/// version: about a minute), so Apply only writes them.
+fn warm_default_skins() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if !others_default() || BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let run = || -> Option<()> {
+            let final_dir = backend::final_dir(&game_dir()?)?;
+            let pkgs = default_skins::packages(&final_dir, &default_skins_root()?, &Default::default()).ok()?;
+            backend::warm_plans(&final_dir, &pkgs);
+            Some(())
+        };
+        run();
+        BUSY.store(false, Ordering::SeqCst);
+    });
+}
+
+#[tauri::command]
+fn set_others_default(on: bool) -> Result<(), String> {
+    save_setting("othersDefault", json!(on))?;
+    if on {
+        warm_default_skins();
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn state() -> Value {
     let game = game_dir();
     json!({
-        "windows": cfg!(target_os = "windows"),
+        "windows": SUPPORTED,
         "gamePath": game.as_ref().map(|p| p.to_string_lossy().to_string()),
         "applied": backend::applied_names(),
         "mods": custom_mods::list(),
         "gameRunning": !platform::game_pids().is_empty(),
+        "othersDefault": others_default(),
     })
 }
 
@@ -131,7 +174,7 @@ async fn settings() -> Value {
         let root = platform::mini_dir();
         let size = |sub: &str| root.as_ref().map(|r| folder_size(&r.join(sub))).unwrap_or(0);
         let state = backend::state_dir();
-        let build = state.as_ref().map(|d| folder_size(&d.join("index")) + folder_size(&d.join("plans"))).unwrap_or(0);
+        let build = state.as_ref().map(|d| folder_size(&d.join("index")) + folder_size(&d.join("plans"))).unwrap_or(0) + size("default-skins");
         let wadalign = state.as_ref().map(|d| folder_size(d)).unwrap_or(0);
         json!({
             "skins": size("cache"),
@@ -170,7 +213,12 @@ async fn clear_storage(kind: String) -> Result<(), String> {
     }
     let dirs: Vec<PathBuf> = match kind.as_str() {
         "skins" => platform::mini_dir().map(|r| r.join("cache")).into_iter().collect(),
-        "build" => backend::state_dir().map(|d| vec![d.join("index"), d.join("plans")]).unwrap_or_default(),
+        "build" => backend::state_dir()
+            .map(|d| vec![d.join("index"), d.join("plans")])
+            .unwrap_or_default()
+            .into_iter()
+            .chain(default_skins_root())
+            .collect(),
         _ => return Err("unknown folder".into()),
     };
     tauri::async_runtime::spawn_blocking(move || {
@@ -198,11 +246,12 @@ fn restart(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn apply(picks: Vec<SkinPick>) -> Result<Value, String> {
-    if !cfg!(target_os = "windows") {
+    if !SUPPORTED {
         return Err("Autrex Mini applies skins on Windows only".into());
     }
     let mods = custom_mods::enabled();
-    if picks.is_empty() && mods.is_empty() {
+    let others = others_default();
+    if picks.is_empty() && mods.is_empty() && !others {
         return Err("Pick a skin or enable a custom mod".into());
     }
     let game = game_dir().ok_or("League of Legends was not found: set its folder first")?;
@@ -222,9 +271,22 @@ async fn apply(picks: Vec<SkinPick>) -> Result<Value, String> {
             Err(e) => failed.push(format!("{}: {e}", p.name)),
         }
     }
-    if packages.is_empty() {
+    if packages.is_empty() && !others {
         return Err(format!("No skin could be downloaded. {}", failed.join("; ")));
     }
+    // Everyone else on default skins: after the player's own skins and mods,
+    // every champion but the ones they picked a skin for
+    let mut defaults: Vec<PathBuf> = Vec::new();
+    if others {
+        let skip: std::collections::HashSet<String> = packages.iter().flat_map(|p| default_skins::package_champions(p)).collect();
+        let (f, root) = (final_dir.clone(), default_skins_root().ok_or("no data folder")?);
+        defaults = tauri::async_runtime::spawn_blocking(move || default_skins::packages(&f, &root, &skip))
+            .await
+            .map_err(|e| e.to_string())??;
+        packages.extend(defaults.iter().cloned());
+    }
+    let default_names: std::collections::HashSet<String> =
+        defaults.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).collect();
     let f = final_dir.clone();
     let written = tauri::async_runtime::spawn_blocking(move || backend::apply(&f, &packages, None, &|| false))
         .await
@@ -233,13 +295,15 @@ async fn apply(picks: Vec<SkinPick>) -> Result<Value, String> {
         Ok(files) => {
             backend::arm_watch(Some(final_dir));
             let label = |file: &String| names.iter().find(|(n, _)| n == file).map(|(_, l)| l.clone()).unwrap_or_else(|| file.clone());
-            let applied: Vec<String> = files.iter().map(label).collect();
+            let applied: Vec<String> = files.iter().filter(|f| !default_names.contains(*f)).map(label).collect();
             for (file, name) in &names {
                 if !files.contains(file) {
                     failed.push(format!("{name}: it could not be placed in the game files"));
                 }
             }
-            Ok(json!({ "applied": applied, "failed": failed }))
+            let defaults_in = files.iter().filter(|f| default_names.contains(*f)).count();
+            Ok(json!({ "applied": applied, "failed": failed,
+                "othersDefault": others.then(|| json!({ "placed": defaults_in, "total": default_names.len() })) }))
         }
         Err(ApplyError::GameRunning) => Err("The game is already running: apply before the match starts".into()),
         Err(ApplyError::Locked(_)) => Err("The game files are in use by another program: close the game and try again".into()),
@@ -277,6 +341,11 @@ async fn restore() -> Result<bool, String> {
 pub fn run() {
     // A patch an earlier session left in the game's files is taken out
     std::thread::spawn(backend::recover_at_startup);
+    // Default skins placed ahead, after the start's own work
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        warm_default_skins();
+    });
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -300,6 +369,7 @@ pub fn run() {
             remove_mod,
             settings,
             set_window_size,
+            set_others_default,
             clear_storage,
             restart
         ])

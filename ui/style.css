@@ -409,3 +409,12 @@ img.ready, .strip-logo { opacity: 1; }
 @media (max-width: 1180px) {
   main { grid-template-columns: 230px 1fr 250px; }
 }
+
+/* Everyone else on default skins */
+.others { display: flex; align-items: center; gap: 12px; margin: 14px 0 10px; padding: 11px 12px; border-radius: 12px; border: 1px solid rgba(255, 255, 255, 0.08); background: rgba(255, 255, 255, 0.03); transition: border-color 0.2s var(--ease), background 0.2s var(--ease); }
+.others.on { border-color: color-mix(in srgb, var(--amber) 45%, transparent); background: color-mix(in srgb, var(--amber) 8%, transparent); }
+.others-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.others-text b { font-size: 13px; font-weight: 600; color: var(--cream); }
+.others-text span { font-size: 11.5px; line-height: 1.4; color: var(--muted); }
+.others .toggle { margin-left: auto; cursor: pointer; }
+.others-chip { font-style: normal; }

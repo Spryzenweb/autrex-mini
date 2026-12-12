@@ -81,6 +81,8 @@ fn shared_bank_donors(map: Option<i64>) -> &'static [(&'static str, &'static str
 
 const VO_LOCALES: [&str; 11] = ["fr_FR", "de_DE", "es_ES", "it_IT", "ko_KR", "ja_JP", "zh_CN", "pt_BR", "ru_RU", "pl_PL", "tr_TR"];
 const SKN_MAGIC: [u8; 4] = [0x33, 0x22, 0x11, 0x00];
+/// Bir özel kostümün kendine ait getirdikleri: doku, statik model, iskelet, animasyon
+const CUSTOM_SKIN_ASSETS: [&[u8]; 6] = [b"DDS ", b"TEX\x00", b"r3d2Mesh", b"r3d2sklt", b"r3d2anmd", b"r3d2canm"];
 
 #[derive(Debug)]
 pub enum BuildError {
@@ -925,18 +927,18 @@ impl PatchBuilder {
         let anim0_ph = path_hash(&anim0_path);
         let mut replacements: HashMap<String, String> = HashMap::new();
 
-        // Bu kuralların yerleştirmediği dosyalar (kendi dokuları, modelleri,
-        // efektleri, ortak WAD'ların BIN'leri): desteklenmiyor
-        let own_kinds: [&[u8]; 3] = [&SKN_MAGIC, b"PROP", b"BKHD"];
+        // Bir özel kostümün şampiyon WAD'ındaki kendi dokuları, modelleri,
+        // iskeletleri, animasyonları: bu kurallar yerleştirmez, genel mod
+        // kuralları barındırıp BIN'leri onlara yönlendirir. İndirilen kostüm
+        // paketlerinin hiçbirinde yok; arayüz BIN'leri ve ses paketleri ise bu
+        // kuralların bilerek dışarıda bıraktığı dosyalar (genel kurallarla
+        // yerleşince Viego, Jinx, Mordekaiser, Kai'Sa, Ahri, Morgana ve
+        // kromalarının 19 paketi oyunda bozuluyordu)
         let foreign = pkg
             .files
             .iter()
-            .filter(|(ph, wname, dec)| {
-                let head4 = dec.get(..4).unwrap_or(dec);
-                *ph != skin0_ph
-                    && !(dec.is_empty() || matches!(dec[0], b'{' | b'[' | b'#'))
-                    && !(wname.to_lowercase().starts_with(&format!("{lc}.")) && own_kinds.contains(&head4))
-                    && head4 != b"BKHD"
+            .filter(|(_ph, wname, dec)| {
+                wname.to_lowercase().starts_with(&format!("{lc}.")) && CUSTOM_SKIN_ASSETS.iter().any(|m| dec.starts_with(m))
             })
             .count();
         if foreign > 0 {

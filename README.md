@@ -4,7 +4,7 @@
 
 <p align="center">
   Pick a League of Legends skin, press Apply, play. Open source, small and fast.<br>
-  <a href="https://github.com/Spryzenweb/autrex-mini/releases/latest"><b>Download for Windows</b></a> ·
+  <a href="https://github.com/Spryzenweb/autrex-mini/releases/latest"><b>Download for Windows and macOS</b></a> ·
   <a href="https://autrex.app/mods">Custom skins</a> ·
   <a href="https://discord.com/invite/9pRAkEmu5e">Discord</a>
 </p>
@@ -22,6 +22,8 @@ match ends.
 ## Features
 
 - Every champion and skin, chromas included (skins the library does not have are greyed out)
+- **Everyone else on default skins**: one switch, and every other player in your match (teammates
+  and enemies) shows their base skin on your screen, while the skins you picked stay
 - Your own custom mods: `.fantome` and `.zip` skins, maps, fonts and HUD mods, each with an on/off switch
 - One click to put the game files back
 - A clear "applied" card after each Apply: what went in, what was left out, what to do next
@@ -29,7 +31,7 @@ match ends.
 - Repeat builds in a second or two (placement plans are cached per game version)
 - Settings: window size (Compact to Extra large), Classic or Winter theme with falling snow,
   and how much disk space downloads, mods, caches and backups take (with one-click clearing)
-- Comes as an installer or a single portable `.exe`
+- Windows: an installer or a single portable `.exe`. macOS: a `.dmg` for Apple silicon and Intel
 
 ## Screenshots
 
@@ -42,11 +44,13 @@ match ends.
 1. Install and open Autrex Mini. It finds League of Legends by itself; if it doesn't, press **Game folder**.
 2. Pick a champion on the left, then a skin (and a chroma if you like).
 3. Optional: under **Custom mods**, press **+ Add** for your own mods. More at [autrex.app/mods](https://autrex.app/mods).
+   Turn on **Everyone else on default skins** to see every other champion in its base skin.
 4. Press **Apply** before your match starts.
 5. **Keep Autrex Mini open** until the match ends: it restores the game's files when the game closes.
    If the app was closed early, opening it again restores them.
 
-Windows only.
+Windows and macOS. The macOS build is published as a `.dmg` on the releases page;
+this repository builds the Windows app.
 
 ## Building
 
