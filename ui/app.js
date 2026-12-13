@@ -369,6 +369,10 @@ function setPatch(applied, fresh = false) {
   $('patch').querySelector('span').textContent = applied.length ? `Patch on · ${applied.length} skin${applied.length > 1 ? 's' : ''}` : 'Patch off'
 }
 
+T?.event?.listen('apply-stage', (e) => {
+  if (applying && e.payload === 'writing') $('applyLabel').textContent = 'Writing into the game files…'
+})
+
 async function refreshState() {
   const s = await invoke('state')
   $('gamePath').textContent = s.gamePath || 'League of Legends not found: set its folder'
@@ -379,6 +383,13 @@ async function refreshState() {
   renderMods(s.mods || [])
   renderOthers()
   if (!s.windows) status('Skins are applied on Windows only', 'bad')
+  else if (s.crashed) {
+    // The game closed right after it opened: most often a custom mod made for an older patch
+    status(
+      `The game closed ${s.crashed.secs}s after it started. ${s.mods?.some((m) => m.enabled) ? 'One of your custom mods may be outdated for this patch: turn them off one by one to find it.' : 'Try again, and if it happens again apply fewer skins at once.'}`,
+      'bad'
+    )
+  }
   return s
 }
 
@@ -408,16 +419,17 @@ $('clear').onclick = () => {
   savePicks()
   syncCards()
 }
-let applyStage = 0
+let applying = false
 $('apply').onclick = async () => {
   if (!picks.size && !enabledMods() && !othersDefault) return status('Pick a skin or turn on a custom mod', 'bad')
   const btn = $('apply')
   btn.disabled = true
   btn.classList.add('working')
-  $('applyLabel').textContent = 'Downloading skins…'
-  // The backend says nothing until it is done: the second stage is shown after a moment
-  clearTimeout(applyStage)
-  applyStage = setTimeout(() => ($('applyLabel').textContent = 'Writing into the game files…'), 1400)
+  // With nothing to download the writing starts right away; otherwise the
+  // backend says when the downloads are done ("apply-stage"), so a slow
+  // download is not shown as writing
+  $('applyLabel').textContent = picks.size ? 'Downloading skins…' : 'Writing into the game files…'
+  applying = true
   $('status').classList.add('hidden')
   try {
     const r = await invoke('apply', { picks: [...picks.values()] })
@@ -428,7 +440,7 @@ $('apply').onclick = async () => {
     btn.classList.add('shake')
     setTimeout(() => btn.classList.remove('shake'), 500)
   } finally {
-    clearTimeout(applyStage)
+    applying = false
     btn.disabled = false
     btn.classList.remove('working')
     renderApplyLabel()
@@ -664,6 +676,8 @@ syncSettingsTheme()
 snow.update()
 renderPicks()
 refreshState()
+// Back from a game: the state is read again (the crash warning included)
+window.addEventListener('focus', () => refreshState().catch(() => {}))
 loadChampions().catch(() => status('Champion list could not be loaded (no internet?)', 'bad'))
 fetch(MANIFEST)
   .then((r) => r.json())

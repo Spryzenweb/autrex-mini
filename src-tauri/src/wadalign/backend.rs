@@ -340,14 +340,35 @@ fn restore_locked(store: &PatchStore, final_dir: Option<&Path>) -> bool {
     }
 }
 
+/// The game closed soon after it opened with a patch in it (most often a
+/// custom mod made for an older game patch): seconds and the packages written.
+static CRASH_HINT: Mutex<Option<(u64, Vec<String>)>> = Mutex::new(None);
+
+/// Taken once: the window says it a single time.
+pub fn take_crash_hint() -> Option<(u64, Vec<String>)> {
+    CRASH_HINT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// A game that closes this soon after it opened did not end normally.
+const CRASH_SECS: u64 = 90;
+
 fn restore_after_exit(mut pids: Vec<u32>, final_dir: Option<PathBuf>) {
     let Some(store) = store() else { return };
+    let started = Instant::now();
+    let written = store.applied_skins();
+    let mut first = true;
     while !pids.is_empty() {
         if !wait_for_exit(&pids) {
             eprintln!("[WADALIGN] Kostüm bir sonraki lobide, maçta ya da Autrex açılışında çıkarılacak");
             WATCHED.lock().unwrap_or_else(|e| e.into_inner()).clear();
             return;
         }
+        let secs = started.elapsed().as_secs();
+        if first && secs < CRASH_SECS && !written.is_empty() {
+            eprintln!("[WADALIGN] Oyun açıldıktan {secs} sn sonra kapandı (çökme olabilir): {}", written.join(", "));
+            *CRASH_HINT.lock().unwrap_or_else(|e| e.into_inner()) = Some((secs, written.clone()));
+        }
+        first = false;
         // Bu arada yeniden açılan oyun (yeniden bağlanma) da beklenir
         pids = game_pids();
     }

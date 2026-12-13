@@ -14,7 +14,7 @@ mod wadalign;
 use serde_json::{json, Value};
 use skins::SkinPick;
 use std::path::{Path, PathBuf};
-use tauri::{LogicalSize, Manager, RunEvent, WebviewWindow};
+use tauri::{Emitter, LogicalSize, Manager, RunEvent, WebviewWindow};
 use wadalign::backend::{self, ApplyError};
 
 /// Platforms skins are applied on.
@@ -157,6 +157,7 @@ fn state() -> Value {
         "mods": custom_mods::list(),
         "gameRunning": !platform::game_pids().is_empty(),
         "othersDefault": others_default(),
+        "crashed": backend::take_crash_hint().map(|(secs, names)| json!({ "secs": secs, "names": names })),
     })
 }
 
@@ -245,7 +246,7 @@ fn restart(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn apply(picks: Vec<SkinPick>) -> Result<Value, String> {
+async fn apply(app: tauri::AppHandle, picks: Vec<SkinPick>) -> Result<Value, String> {
     if !SUPPORTED {
         return Err("Autrex Mini applies skins on Windows only".into());
     }
@@ -274,6 +275,8 @@ async fn apply(picks: Vec<SkinPick>) -> Result<Value, String> {
     if packages.is_empty() && !others {
         return Err(format!("No skin could be downloaded. {}", failed.join("; ")));
     }
+    // The skins are on disk: the window shows the writing step from here on
+    let _ = app.emit("apply-stage", "writing");
     // Everyone else on default skins: after the player's own skins and mods,
     // every champion but the ones they picked a skin for
     let mut defaults: Vec<PathBuf> = Vec::new();

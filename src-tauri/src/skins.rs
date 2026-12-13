@@ -77,6 +77,11 @@ fn git_blob_sha1(bytes: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Zip archives start with "PK".
+fn is_zip(bytes: &[u8]) -> bool {
+    bytes.len() > 4 && bytes.starts_with(b"PK")
+}
+
 async fn fetch(url: &str) -> Result<Vec<u8>, String> {
     let r = http().get(url).send().await.map_err(|e| e.to_string())?;
     if r.status().as_u16() == 404 {
@@ -102,12 +107,31 @@ pub async fn download(pick: &SkinPick) -> Result<PathBuf, String> {
             return Ok(path);
         }
     }
-    let url = format!("{SKINS_BASE}/{}", rel.trim_start_matches("skins/"));
-    let bytes = match fetch(&url).await {
-        Ok(b) => b,
+    // A skin package is a zip; a server that answers with an error page or a
+    // cut-off file must not be written to the cache as if it were the skin.
+    // The file also has to be the one the manifest names (the mirror can lag
+    // behind GitHub after a game patch).
+    let matches = |b: &[u8]| want.as_ref().map_or(true, |(sha, _)| git_blob_sha1(b) == *sha);
+    let tail = rel.trim_start_matches("skins/");
+    let mut fallback: Option<Vec<u8>> = None;
+    let mut bytes: Option<Vec<u8>> = None;
+    match fetch(&format!("{SKINS_BASE}/{tail}")).await {
+        Ok(b) if is_zip(&b) && matches(&b) => bytes = Some(b),
+        Ok(b) if is_zip(&b) => fallback = Some(b),
+        Ok(_) => {}
         Err(e) if e.contains("not in the library") => return Err(e),
-        Err(_) => fetch(&format!("{MIRROR_BASE}/{}", rel.trim_start_matches("skins/"))).await?,
-    };
+        Err(_) => {}
+    }
+    if bytes.is_none() {
+        match fetch(&format!("{MIRROR_BASE}/{tail}")).await {
+            Ok(b) if is_zip(&b) && matches(&b) => bytes = Some(b),
+            Ok(b) if is_zip(&b) && fallback.is_none() => fallback = Some(b),
+            Ok(_) => {}
+            Err(e) if fallback.is_none() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let bytes = bytes.or(fallback).ok_or("the downloaded file was broken: try again in a moment")?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
