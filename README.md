@@ -52,6 +52,17 @@ match ends.
 Windows and macOS. The macOS build is published as a `.dmg` on the releases page;
 this repository builds the Windows app.
 
+### macOS: first launch
+
+The Mac app isn't notarized, so macOS blocks it or says it is damaged. After you drag
+**Autrex Mini** into Applications, open **Terminal** and run this once:
+
+```bash
+xattr -cr "/Applications/Autrex Mini.app"
+```
+
+Then open Autrex Mini as usual.
+
 ## Building
 
 Needs [Rust](https://rustup.rs) and Node.js (only for the Tauri CLI).
