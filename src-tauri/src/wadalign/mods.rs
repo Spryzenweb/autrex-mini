@@ -158,6 +158,103 @@ fn locale_match(name: &str) -> Option<(String, String)> {
     ok.then(|| (name[..base.len()].to_string(), name[base.len() + 1..base.len() + 6].to_string()))
 }
 
+/// The locale the client runs in, for the game in *final_dir*
+/// (`<root>/Game/DATA/FINAL`): the Riot Client's install record, else the
+/// game's own LeagueClientSettings.yaml.
+pub(super) fn read_active_locale(final_dir: &Path) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    let metadata = Some(PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into())).join("Riot Games").join("Metadata"));
+    #[cfg(not(target_os = "windows"))]
+    let metadata: Option<PathBuf> = None;
+    locale_for(final_dir, metadata.as_deref())
+}
+
+/// read_active_locale, with Riot's install records (`league_of_legends.*`
+/// folders: live, pbe...) in *metadata*.
+fn locale_for(final_dir: &Path, metadata: Option<&Path>) -> Option<String> {
+    fn yaml(path: &Path) -> Option<serde_yaml::Value> {
+        serde_yaml::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    }
+    fn text(v: &serde_yaml::Value) -> Option<String> {
+        v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    }
+    fn norm(p: &str) -> String {
+        p.replace('\\', "/").trim_end_matches('/').to_lowercase()
+    }
+    let game = final_dir.parent()?.parent()?;
+    let root = game.parent();
+    if let (Some(root), Some(metadata)) = (root, metadata) {
+        let want = norm(&root.to_string_lossy());
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(metadata).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        dirs.sort();
+        for dir in dirs {
+            let name = file_name(&dir);
+            if !name.to_lowercase().starts_with("league_of_legends.") {
+                continue;
+            }
+            let Some(v) = yaml(&dir.join(format!("{name}.product_settings.yaml"))) else { continue };
+            if v["product_install_full_path"].as_str().map(norm) != Some(want.clone()) {
+                continue;
+            }
+            if let Some(l) = text(&v["settings"]["locale"]).or_else(|| text(&v["locale_data"]["default_locale"])) {
+                return Some(l);
+            }
+        }
+    }
+    root.into_iter().chain([game]).find_map(|d| text(&yaml(&d.join("Config").join("LeagueClientSettings.yaml"))?["install"]["globals"]["locale"]))
+}
+
+/// Of the *installed* locales (one WAD each), the one the client loads: the
+/// *active* one (an English client without its own WAD: en_US), else the only one.
+pub(super) fn loaded_locale<'a>(installed: &[&'a str], active: Option<&str>) -> Option<&'a str> {
+    let find = |loc: &str| installed.iter().copied().find(|l| l.eq_ignore_ascii_case(loc));
+    if let Some(a) = active {
+        let hit = find(a).or_else(|| if a.to_lowercase().starts_with("en_") { find("en_US") } else { None });
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    (installed.len() == 1).then(|| installed[0])
+}
+
+/// The game WAD a mod's *name* WAD changes, of the game's WADs by lowercase
+/// file name. A locale WAD (Map11.ja_JP) goes to the client's loaded locale
+/// (loaded_locale); if that is unknown, to the same name.
+fn locale_wad(by_name: &BTreeMap<String, PathBuf>, name: &str, active: Option<&str>) -> Option<PathBuf> {
+    let exact = || by_name.get(&name.to_lowercase()).cloned();
+    let Some((base, _)) = locale_match(name) else { return exact() };
+    let base = base.to_lowercase();
+    let same: Vec<(String, &PathBuf)> = by_name.iter().filter_map(|(n, p)| locale_match(n).filter(|(b, _)| *b == base).map(|(_, l)| (l, p))).collect();
+    let installed: Vec<&str> = same.iter().map(|(l, _)| l.as_str()).collect();
+    match loaded_locale(&installed, active) {
+        Some(l) => same.iter().find(|(x, _)| x == l).map(|(_, p)| (*p).clone()),
+        None => exact(),
+    }
+}
+
+/// {mod's path hash: game's} for the voice files among *paths* (as the game's
+/// BINs name them, under /vo/en_us/). A mod made for *mod_loc* names them by
+/// its locale or en_US; the client's locale WAD by *client_loc* or en_US,
+/// whichever it *has*.
+fn vo_remap<'a>(paths: impl Iterator<Item = &'a str>, mod_loc: &str, client_loc: &str, has: impl Fn(u64) -> bool) -> HashMap<u64, u64> {
+    const EN: &str = "/vo/en_us/";
+    let at = |low: &str, loc: &str| path_hash(&low.replace(EN, &format!("/vo/{}/", loc.to_lowercase())));
+    let mut out = HashMap::new();
+    for p in paths {
+        let low = p.to_lowercase();
+        if !low.contains(EN) {
+            continue;
+        }
+        let Some(to) = [at(&low, client_loc), path_hash(&low)].into_iter().find(|h| has(*h)) else { continue };
+        for from in [at(&low, mod_loc), path_hash(&low)] {
+            if from != to {
+                out.insert(from, to);
+            }
+        }
+    }
+    out
+}
+
 /// `MapN.` ile başlayan WAD: yalnız o haritada yüklenir.
 fn map_wad_match(name: &str) -> Option<i64> {
     let low = name.to_lowercase();
@@ -969,20 +1066,15 @@ impl PatchBuilder {
         self.game_wads.as_ref().unwrap()
     }
 
-    /// Bir modun *name* adlı WAD'ının dosyalarını değiştirdiği oyun WAD'ı.
-    /// İstemcide olmayan bir dilinki (Map11.ja_JP) istemcinin dilininki.
+    /// The game WAD whose files a mod's *name* WAD changes (locale_wad).
     pub(super) fn game_wad(&mut self, name: &str) -> Option<PathBuf> {
-        let by_name = &self.list_wads().1;
-        if let Some(p) = by_name.get(&name.to_lowercase()) {
-            return Some(p.clone());
-        }
-        let (base, _) = locale_match(name)?;
-        let same: Vec<&PathBuf> = by_name
-            .iter()
-            .filter(|(n, _)| locale_match(n).is_some_and(|(b, _)| b.to_lowercase() == base.to_lowercase()))
-            .map(|(_, p)| p)
-            .collect();
-        (same.len() == 1).then(|| same[0].clone())
+        let active = self.active_locale();
+        locale_wad(&self.list_wads().1, name, active.as_deref())
+    }
+
+    /// The client's locale (read_active_locale), read once.
+    pub(super) fn active_locale(&mut self) -> Option<String> {
+        self.active_locale.get_or_insert_with(|| read_active_locale(&self.final_dir)).clone()
     }
 
     fn sibling_wads(&mut self, wad: &Path) -> Vec<PathBuf> {
@@ -1919,6 +2011,28 @@ impl<'a> ModPlacer<'a> {
 
     // -- mod
 
+    /// The game's path hash for a voice file *ph* of the mod's *mod_wad*, made
+    /// for another locale than the client's locale WAD *wad* it went to
+    /// (vo_remap, over the BINs of *wad*'s base WAD). *maps* keeps the remaps.
+    fn vo_hash(&mut self, mod_wad: &str, wad: &Path, ph: u64, toc: &Toc, maps: &mut HashMap<(String, String), HashMap<u64, u64>>) -> BResult<Option<u64>> {
+        let (Some((_, mod_loc)), Some((_, client_loc))) = (locale_match(mod_wad), locale_match(&file_name(wad))) else { return Ok(None) };
+        if mod_loc.eq_ignore_ascii_case(&client_loc) {
+            return Ok(None);
+        }
+        let key = (wkey(wad), mod_loc.to_lowercase());
+        if !maps.contains_key(&key) {
+            let remap = match self.b.base_wad(wad) {
+                Some(base) => {
+                    let index = bin_index(self.b, &base)?;
+                    vo_remap(index.values().flatten().map(|(_, s)| s.as_str()), &mod_loc, &client_loc, |h| toc.contains_key(&h))
+                }
+                None => HashMap::new(),
+            };
+            maps.insert(key.clone(), remap);
+        }
+        Ok(maps[&key].get(&ph).copied())
+    }
+
     pub fn place(&mut self, files: Vec<ModFile>) -> BResult<()> {
         let mut targets: HashMap<String, (Arc<Toc>, Arc<HashSet<u64>>)> = HashMap::new();
         let mut target_order: Vec<PathBuf> = Vec::new();
@@ -1927,6 +2041,7 @@ impl<'a> ModPlacer<'a> {
         let mut blocked: HashSet<(String, u64)> = HashSet::new();
         let mut champions: BTreeSet<String> = BTreeSet::new();
         let mut other_maps = 0;
+        let mut vo_maps: HashMap<(String, String), HashMap<u64, u64>> = HashMap::new();
         for f in &files {
             let Some(mut wad) = self.b.game_wad(&f.wad) else {
                 eprintln!("[WADALIGN] {}: oyunda {} yok: dosyaları dışarıda", self.label, f.wad);
@@ -1946,6 +2061,13 @@ impl<'a> ModPlacer<'a> {
                 target_order.push(wad.clone());
             }
             let mut slot = targets[&wkey(&wad)].0.get(&f.ph).copied();
+            let mut f = f.clone();
+            if slot.is_none()
+                && let Some(ph) = self.vo_hash(&f.wad, &wad, f.ph, &targets[&wkey(&wad)].0, &mut vo_maps)?
+            {
+                f.ph = ph;
+                slot = targets[&wkey(&wad)].0.get(&ph).copied();
+            }
             if slot.is_none() {
                 // Oyun bu yolu şampiyonun (ya da haritanın) başka bir WAD'ında tutuyor olabilir
                 for other in self.b.sibling_wads(&wad) {
@@ -1962,18 +2084,18 @@ impl<'a> ModPlacer<'a> {
                 }
             }
             let Some(slot) = slot else {
-                new.push(f.clone());
+                new.push(f);
                 continue;
             };
             let shared = &targets[&wkey(&wad)].1;
             if slot.dup != 0 || shared.contains(&slot.off) || slot.kind != 3 {
                 if head4(&f.data) == b"PROP" {
-                    new.push(f.clone());
+                    new.push(f);
                     continue;
                 }
                 blocked.insert((wkey(&wad), f.ph));
             }
-            located.push((f.clone(), wad, slot));
+            located.push((f, wad, slot));
         }
         let by_all = self.shared_by_all(&located, &targets, &blocked);
         blocked.retain(|k| !by_all.contains(k));
@@ -2522,6 +2644,133 @@ mod tests {
         assert_eq!(locale_match("Annie.wad.client"), None);
         assert_eq!(map_wad_match("Map11.fr_FR.wad.client"), Some(11));
         assert_eq!(map_wad_match("Mapx.wad.client"), None);
+    }
+
+    /// A fresh, empty folder under the system temp folder.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wadalign-mods-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn locale_from_product_settings() {
+        let dir = scratch("product-settings");
+        let root = dir.join("Riot Games").join("League of Legends");
+        let final_dir = root.join("Game").join("DATA").join("FINAL");
+        let meta = dir.join("Metadata");
+        // Riot writes forward slashes; casing may differ from the folder we were given
+        let install = root.to_string_lossy().replace('\\', "/").to_uppercase();
+        write(
+            &meta.join("league_of_legends.live").join("league_of_legends.live.product_settings.yaml"),
+            &format!("locale_data:\n  default_locale: ko_KR\nproduct_install_full_path: \"{install}/\"\nsettings:\n  locale: en_US\n"),
+        );
+        write(
+            &meta.join("league_of_legends.pbe").join("league_of_legends.pbe.product_settings.yaml"),
+            "product_install_full_path: D:/Riot Games/League of Legends (PBE)\nsettings:\n  locale: ja_JP\n",
+        );
+        // the client's own settings lose to the Riot Client's
+        write(&root.join("Config").join("LeagueClientSettings.yaml"), "install:\n  globals:\n    locale: zh_TW\n");
+        assert_eq!(locale_for(&final_dir, Some(&meta)), Some("en_US".into()));
+
+        // no settings.locale: the default one
+        write(
+            &meta.join("league_of_legends.live").join("league_of_legends.live.product_settings.yaml"),
+            &format!("locale_data:\n  default_locale: ko_KR\nproduct_install_full_path: {install}\n"),
+        );
+        assert_eq!(locale_for(&final_dir, Some(&meta)), Some("ko_KR".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locale_from_client_settings() {
+        let dir = scratch("client-settings");
+        let root = dir.join("League of Legends");
+        let final_dir = root.join("Game").join("DATA").join("FINAL");
+        let meta = dir.join("Metadata");
+        write(
+            &meta.join("league_of_legends.live").join("league_of_legends.live.product_settings.yaml"),
+            "product_install_full_path: C:/Somewhere/Else\nsettings:\n  locale: ja_JP\n",
+        );
+        assert_eq!(locale_for(&final_dir, Some(&meta)), None);
+        write(&root.join("Config").join("LeagueClientSettings.yaml"), "install:\n  globals:\n    locale: zh_TW\n    region: TW2\n");
+        assert_eq!(locale_for(&final_dir, Some(&meta)), Some("zh_TW".into()));
+        assert_eq!(locale_for(&final_dir, None), Some("zh_TW".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wads(names: &[&str]) -> BTreeMap<String, PathBuf> {
+        names.iter().map(|n| (n.to_lowercase(), PathBuf::from("FINAL").join(n))).collect()
+    }
+
+    fn picked(by_name: &BTreeMap<String, PathBuf>, name: &str, active: Option<&str>) -> Option<String> {
+        locale_wad(by_name, name, active).map(|p| file_name(&p))
+    }
+
+    #[test]
+    fn locale_wads_follow_the_active_locale() {
+        let both = wads(&["Warwick.wad.client", "Warwick.en_US.wad.client", "Warwick.zh_TW.wad.client"]);
+        for name in ["Warwick.zh_TW.wad.client", "Warwick.ko_KR.wad.client", "Warwick.en_US.wad.client"] {
+            assert_eq!(picked(&both, name, Some("en_US")).as_deref(), Some("Warwick.en_US.wad.client"), "{name}");
+            assert_eq!(picked(&both, name, Some("zh_TW")).as_deref(), Some("Warwick.zh_TW.wad.client"), "{name}");
+        }
+        // unknown active locale, several installed: only an exact match
+        assert_eq!(picked(&both, "Warwick.zh_TW.wad.client", None).as_deref(), Some("Warwick.zh_TW.wad.client"));
+        assert_eq!(picked(&both, "Warwick.ko_KR.wad.client", None), None);
+        // non-locale WADs: exact match only
+        assert_eq!(picked(&both, "warwick.WAD.client", Some("en_US")).as_deref(), Some("Warwick.wad.client"));
+        assert_eq!(picked(&both, "Annie.wad.client", Some("en_US")), None);
+    }
+
+    #[test]
+    fn english_locales_fall_back_to_en_us() {
+        let us = wads(&["Global.en_US.wad.client", "Global.zh_TW.wad.client"]);
+        assert_eq!(picked(&us, "Global.zh_TW.wad.client", Some("en_GB")).as_deref(), Some("Global.en_US.wad.client"));
+        let gb = wads(&["Global.en_GB.wad.client", "Global.en_US.wad.client", "Global.zh_TW.wad.client"]);
+        assert_eq!(picked(&gb, "Global.zh_TW.wad.client", Some("en_GB")).as_deref(), Some("Global.en_GB.wad.client"));
+        assert_eq!(picked(&gb, "Global.en_US.wad.client", Some("en_GB")).as_deref(), Some("Global.en_GB.wad.client"));
+    }
+
+    #[test]
+    fn lone_locale_wad_without_settings() {
+        let one = wads(&["Map11.wad.client", "Map11.zh_TW.wad.client"]);
+        assert_eq!(picked(&one, "Map11.ja_JP.wad.client", None).as_deref(), Some("Map11.zh_TW.wad.client"));
+        // an active locale the client has no WAD for
+        assert_eq!(picked(&one, "Map11.ja_JP.wad.client", Some("ko_KR")).as_deref(), Some("Map11.zh_TW.wad.client"));
+    }
+
+    #[test]
+    fn vo_hashes_follow_the_client_locale() {
+        let bank = "ASSETS/Sounds/Wwise2016/VO/en_US/Characters/Warwick/Skins/Base/Warwick_Base_VO_audio.wpk";
+        let other = "ASSETS/Sounds/Wwise2016/SFX/Characters/Warwick/Skins/Base/Warwick_Base_SFX_audio.wpk";
+        let at = |loc: &str| path_hash(&bank.replace("en_US", loc));
+        let paths = [bank, other];
+
+        // zh_TW mod into an en_US client: the en_US file
+        let toc: HashSet<u64> = [at("en_US"), path_hash(other)].into();
+        let m = vo_remap(paths.iter().copied(), "zh_TW", "en_US", |h| toc.contains(&h));
+        assert_eq!(m.get(&at("zh_TW")), Some(&at("en_US")));
+        assert!(!m.contains_key(&path_hash(other)));
+
+        // en_US mod into a zh_TW client whose WAD names its files by its locale
+        let toc: HashSet<u64> = [at("zh_TW")].into();
+        let m = vo_remap(paths.iter().copied(), "en_US", "zh_TW", |h| toc.contains(&h));
+        assert_eq!(m.get(&at("en_US")), Some(&at("zh_TW")));
+
+        // ko_KR mod into a zh_TW client whose WAD keeps the en_US names
+        let toc: HashSet<u64> = [at("en_US")].into();
+        let m = vo_remap(paths.iter().copied(), "ko_KR", "zh_TW", |h| toc.contains(&h));
+        assert_eq!(m.get(&at("ko_KR")), Some(&at("en_US")));
+
+        // nothing to land on: no remap
+        let m = vo_remap(paths.iter().copied(), "zh_TW", "en_US", |_| false);
+        assert!(m.is_empty());
     }
 
     #[test]
