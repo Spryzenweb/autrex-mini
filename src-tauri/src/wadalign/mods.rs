@@ -124,6 +124,9 @@ fn target_hash(path: &str) -> u64 {
 }
 
 fn ext_of_magic(data: &[u8]) -> &'static str {
+    if is_sound_pack(data) {
+        return "wpk";
+    }
     match head4(data) {
         b"TEX\0" => "tex",
         b"DDS " => "dds",
@@ -485,26 +488,137 @@ fn bin_index(b: &mut PatchBuilder, wad: &Path) -> BResult<Arc<HashMap<u64, Vec<(
     if let Some(hit) = BIN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
         return Ok(hit.clone());
     }
-    let ordered = b.ordered(wad)?;
     let mut index: HashMap<u64, Vec<(u64, String)>> = HashMap::new();
-    let mut f = std::fs::File::open(wad).map_err(|e| e.to_string())?;
+    each_prop_bin(b, wad, &mut |bin_ph, data| {
+        for (h, s) in prop_strings(data) {
+            index.entry(h).or_default().push((bin_ph, s));
+        }
+    })?;
+    let index = Arc::new(index);
+    BIN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, index.clone());
+    Ok(index)
+}
+
+/// Calls *f* with (path hash, bytes) for every scannable PROP BIN of *wad*.
+fn each_prop_bin(b: &mut PatchBuilder, wad: &Path, f: &mut dyn FnMut(u64, &[u8])) -> BResult<()> {
+    let ordered = b.ordered(wad)?;
+    let mut file = std::fs::File::open(wad).map_err(|e| e.to_string())?;
     for (bin_ph, e) in ordered.iter() {
         if e.kind != 3 || e.usz > MAX_SCANNED_BIN {
             continue;
         }
-        let chunk = read_chunk(&mut f, e)?;
+        let chunk = read_chunk(&mut file, e)?;
         if chunk.len() < 4 || starts_with(&chunk, 4) != b"PROP" {
             continue;
         }
         b.check()?;
         let Ok(data) = decompress(&chunk) else { continue };
-        for (h, s) in prop_strings(&data) {
-            index.entry(h).or_default().push((*bin_ph, s));
+        f(*bin_ph, &data);
+    }
+    Ok(())
+}
+
+/// {file path hash: [BIN path hash]}: the PROP BINs of *wad* that name a
+/// *wanted* file only by its hash (a file value), never by a path string.
+fn u64_refs_of(b: &mut PatchBuilder, wad: &Path, wanted: &HashSet<u64>) -> BResult<HashMap<u64, Vec<u64>>> {
+    let mut out: HashMap<u64, Vec<u64>> = HashMap::new();
+    if wanted.is_empty() {
+        return Ok(out);
+    }
+    each_prop_bin(b, wad, &mut |bin_ph, data| {
+        for (_, h) in hash_offsets(data, wanted) {
+            let bins = out.entry(h).or_default();
+            if !bins.contains(&bin_ph) {
+                bins.push(bin_ph);
+            }
+        }
+    })?;
+    Ok(out)
+}
+
+fn skin_bin(champion: &str, n: u32) -> u64 {
+    path_hash(&format!("data/characters/{champion}/skins/skin{n}.bin"))
+}
+
+/// *path*, a voice-over path under `/vo/en_us/` (how skin BINs name it), as a
+/// *locale* WAD may hash it; None for other paths and for en_US itself.
+fn localized(path: &str, locale: &str) -> Option<String> {
+    let (low, loc) = (path.to_lowercase(), locale.to_lowercase());
+    (loc != "en_us" && low.contains("/vo/en_us/")).then(|| low.replace("/vo/en_us/", &format!("/vo/{loc}/")))
+}
+
+/// The sound packs (.wpk) of a base WAD's BIN *index*, keyed both by their own
+/// path hash and by the hash their *locale* WAD may use, each with the BIN
+/// path strings that name it.
+fn wpk_names(index: &HashMap<u64, Vec<(u64, String)>>, locale: &str) -> HashMap<u64, Vec<(u64, String)>> {
+    let mut out: HashMap<u64, Vec<(u64, String)>> = HashMap::new();
+    for (h, refs) in index {
+        for (bin, s) in refs.iter().filter(|(_, s)| s.to_lowercase().ends_with(".wpk")) {
+            out.entry(*h).or_default().push((*bin, s.clone()));
+            if let Some(l) = localized(s, locale) {
+                out.entry(path_hash(&l)).or_default().push((*bin, s.clone()));
+            }
         }
     }
-    let index = Arc::new(index);
-    BIN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, index.clone());
-    Ok(index)
+    out
+}
+
+/// The BINs whose sound packs stay: skin0's (unless *replaced* holds it), the
+/// champion's root BIN and every BIN naming a *replaced* pack.
+fn wpk_keep(names: &HashMap<u64, Vec<(u64, String)>>, champion: &str, replaced: &[u64]) -> HashSet<u64> {
+    let mut keep: HashSet<u64> = replaced.iter().filter_map(|h| names.get(h)).flatten().map(|(bin, _)| *bin).collect();
+    let skin0 = skin_bin(champion, 0);
+    if !replaced.contains(&skin0) {
+        keep.insert(skin0);
+    }
+    keep.insert(path_hash(&format!("data/characters/{champion}/{champion}.bin")));
+    keep
+}
+
+/// Uncompressed, unshared sound pack slots of a locale WAD's *toc* that no BIN
+/// in *keep* names and are not *busy*, as (BIN path, path hash, slot),
+/// smallest first. Skins, their sub-forms and mode variants may all name one.
+fn wpk_donors(
+    names: &HashMap<u64, Vec<(u64, String)>>,
+    toc: &Toc,
+    shared: &HashSet<u64>,
+    keep: &HashSet<u64>,
+    busy: &dyn Fn(u64, &str) -> bool,
+) -> Vec<(String, u64, Entry)> {
+    let mut out: Vec<(String, u64, Entry)> = toc
+        .iter()
+        .filter(|(_, e)| e.dup == 0 && e.kind == 0 && !shared.contains(&e.off))
+        .filter_map(|(ph, e)| {
+            let refs = names.get(ph)?;
+            let s = &refs.first()?.1;
+            (refs.iter().all(|(b, _)| !keep.contains(b)) && !busy(*ph, s)).then(|| (s.clone(), *ph, *e))
+        })
+        .collect();
+    out.sort_by_key(|d| (d.2.usz, d.1));
+    out
+}
+
+/// The locale WADs among a champion's *wads* that may lend sound pack slots:
+/// those the mod targets (*targets*, by wkey), else a lone one. With several
+/// installed and none targeted, which one the game loads is unknown: none.
+fn pack_wads(wads: &[PathBuf], targets: &HashSet<String>) -> Vec<PathBuf> {
+    let locale: Vec<&PathBuf> = wads.iter().filter(|w| locale_match(&file_name(w)).is_some()).collect();
+    let hit: Vec<PathBuf> = locale.iter().filter(|w| targets.contains(&wkey(w))).map(|w| (*w).clone()).collect();
+    match locale.as_slice() {
+        [lone] if hit.is_empty() => vec![(*lone).clone()],
+        _ => hit,
+    }
+}
+
+/// Points *ph*, named *name* in the game, at *host*. A localized voice-over
+/// pack's name hashes differently from its slot: the name is redirected too,
+/// so the BINs holding it follow.
+fn redirect(redirects: &mut HashMap<u64, String>, ph: u64, name: &str, host: &str) {
+    redirects.insert(ph, host.to_string());
+    let named = target_hash(name);
+    if named != ph {
+        redirects.insert(named, host.to_string());
+    }
 }
 
 fn read_chunk(f: &mut std::fs::File, e: &Entry) -> BResult<Vec<u8>> {
@@ -1083,6 +1197,8 @@ pub struct ModPlacer<'a> {
     pool: Option<Arc<HostPool>>,
     side: u8,
     lent_banks: Vec<Row>,
+    /// Raw sound pack slots of the champions' locale WADs no kept skin uses.
+    lent_packs: Vec<Row>,
 }
 
 impl<'a> ModPlacer<'a> {
@@ -1103,6 +1219,7 @@ impl<'a> ModPlacer<'a> {
             pool: None,
             side: 1,
             lent_banks: Vec::new(),
+            lent_packs: Vec::new(),
         }
     }
 
@@ -1281,7 +1398,30 @@ impl<'a> ModPlacer<'a> {
         if head4(data) == b"BKHD" {
             return self.host_bank(data, name, "mod|bank");
         }
+        if is_sound_pack(data) {
+            return self.host_wpk(data, name, key);
+        }
         self.host_later(data, key, ext)
+    }
+
+    /// A sound pack, in the best fitting lent pack slot; never in another
+    /// kind of slot (the game would not load it from there).
+    fn host_wpk(&mut self, data: &[u8], name: &str, key: &str) -> BResult<Option<String>> {
+        let mut rows: Vec<Row> =
+            self.lent_packs.iter().filter(|r| r.2.kind == 0 && data.len() + RAW_ROOM <= r.2.usz && !self.used_slots.contains(&(wkey(&r.3), r.1))).cloned().collect();
+        rows.sort_by_key(|r| (r.2.usz, r.1));
+        for (path, ph, slot, wad) in rows {
+            let aligned = match aligned_raw(data, &slot, &format!("{key}|{ph}")) {
+                Ok(a) => a,
+                Err(e) if misfit(&e) => continue,
+                Err(e) => return Err(e),
+            };
+            self.used_slots.insert((wkey(&wad), ph));
+            self.chunks.push((wad, slot, aligned));
+            return Ok(Some(path));
+        }
+        eprintln!("[WADALIGN] {}: {name}: no free sound pack slot of this champion fits {} B", self.label, data.len());
+        Ok(None)
     }
 
     /// Bir Wwise bankı, kendi türünde (_events / _audio) ödünç bir slotta.
@@ -1626,13 +1766,16 @@ impl<'a> ModPlacer<'a> {
     /// adlandırdığı, kendi sürümlerinin adlandırmadığı slotlar: kostümü
     /// oynanırken onları hiçbir şey yüklemez. Yanında, sürümlerinin ulaşmadığı
     /// ses bankı slotları (öteki kostümlerin bankları), yalnız bankları için.
-    fn freed_slots(&mut self, modm: &HashMap<u64, Arc<Vec<u8>>>, follow: &HashMap<u64, u64>, champions: &BTreeSet<String>) -> BResult<(Vec<Row>, Vec<Row>)> {
+    /// Also the sound pack slots no kept skin names (see freed_packs).
+    fn freed_slots(&mut self, modm: &HashMap<u64, Arc<Vec<u8>>>, follow: &HashMap<u64, u64>, champions: &BTreeSet<String>, targets: &HashSet<String>) -> BResult<(Vec<Row>, Vec<Row>, Vec<Row>)> {
         let mut out: Vec<Row> = Vec::new();
         let mut lent: Vec<Row> = Vec::new();
+        let mut packs: Vec<Row> = Vec::new();
         let check = checker(self.b.cancelled.clone());
         for (champion, wads) in self.b.champion_wads(champions) {
-            let roots: Vec<u64> = (0..256).map(|n| path_hash(&format!("data/characters/{champion}/skins/skin{n}.bin"))).filter(|h| modm.contains_key(h)).collect();
+            let roots: Vec<u64> = (0..256).map(|n| skin_bin(&champion, n)).filter(|h| modm.contains_key(h)).collect();
             if roots.is_empty() {
+                packs.extend(self.freed_packs(&champion, &wads, modm, &roots, None, targets)?);
                 continue;
             }
             let mut scan = wads.clone();
@@ -1721,8 +1864,36 @@ impl<'a> ModPlacer<'a> {
                     lent.push((name.clone(), *ph, *e, w.clone()));
                 }
             }
+            packs.extend(self.freed_packs(&champion, &wads, modm, &roots, Some(&after), targets)?);
         }
-        Ok((out, lent))
+        Ok((out, lent, packs))
+    }
+
+    /// Sound pack slots of *champion*'s locale WADs that only other, untouched
+    /// BINs name. Kept: skin0's, the root BIN's, and with no replaced skin BIN
+    /// (*roots*) the packs of every BIN naming a pack the mod replaces;
+    /// *after*: what the mod's skins still reach. Only the locale WAD the game
+    /// loads lends (see pack_wads); *targets*: the WADs the mod's files resolved to.
+    fn freed_packs(&mut self, champion: &str, wads: &[PathBuf], modm: &HashMap<u64, Arc<Vec<u8>>>, roots: &[u64], after: Option<&HashSet<u64>>, targets: &HashSet<String>) -> BResult<Vec<Row>> {
+        let mut out: Vec<Row> = Vec::new();
+        if !modm.values().any(|d| is_sound_pack(d)) {
+            return Ok(out);
+        }
+        let replaced: Vec<u64> = if roots.is_empty() { modm.keys().copied().collect() } else { roots.to_vec() };
+        for w in &pack_wads(wads, targets) {
+            let (Some((_, loc)), Some(base)) = (locale_match(&file_name(w)), self.b.base_wad(w)) else { continue };
+            let names = wpk_names(&*bin_index(self.b, &base)?, &loc);
+            let keep = wpk_keep(&names, champion, &replaced);
+            let (toc, shared) = self.b.slots(w)?;
+            let k = wkey(w);
+            let busy = |ph: u64, s: &str| modm.contains_key(&ph) || self.used_slots.contains(&(k.clone(), ph)) || after.is_some_and(|a| a.contains(&ph) || a.contains(&path_hash(s)));
+            for (s, ph, e) in wpk_donors(&names, &toc, &shared, &keep, &busy) {
+                if is_sound_pack(&read_at(w, e.off, e.csz.min(8))?) {
+                    out.push((s, ph, e, w.clone()));
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn shared_by_all(&self, located: &[(ModFile, PathBuf, Entry)], targets: &HashMap<String, (Arc<Toc>, Arc<HashSet<u64>>)>, blocked: &HashSet<(String, u64)>) -> HashSet<(String, u64)> {
@@ -2035,8 +2206,9 @@ impl<'a> ModPlacer<'a> {
 
         // Değiştirdiği kostümlerin artık adlandırmadığı dosyaların slotları
         let modm: HashMap<u64, Arc<Vec<u8>>> = new.iter().map(|f| (f.ph, f.data.clone())).chain(located.iter().map(|(f, _, _)| (f.ph, f.data.clone()))).collect();
-        let (freed, lent) = self.freed_slots(&modm, &follow, &champions)?;
+        let (freed, lent, packs) = self.freed_slots(&modm, &follow, &champions, &targets.keys().cloned().collect())?;
         self.lent_banks = lent;
+        self.lent_packs = packs;
         if !freed.is_empty() {
             let mb: f64 = freed.iter().map(|r| r.2.usz as f64).sum::<f64>() / 1e6;
             eprintln!("[WADALIGN] {}: kostümlerinin artık kullanmadığı {} slot ({mb:.1} MB) önce onun dosyalarını alır", self.label, freed.len());
@@ -2052,6 +2224,10 @@ impl<'a> ModPlacer<'a> {
                 mod_names.insert(h, format!("#{h:016x}.{}", ext_of_magic(&unnamed[&h].data)));
             }
         }
+
+        // Files only game BINs may name, by hash; looked up the first time one cannot stay in place
+        let others_unnamed: HashSet<u64> = others.iter().map(|(f, _, _)| f.ph).filter(|h| !mod_names.contains_key(h)).collect();
+        let mut by_hash: Option<HashMap<u64, Vec<(PathBuf, u64)>>> = None;
 
         // Diğer dosyalar: aynı baytlar bir kez yazılır
         let mut group_at: HashMap<[u8; 32], usize> = HashMap::new();
@@ -2083,13 +2259,29 @@ impl<'a> ModPlacer<'a> {
                 named.push((name, f, wad, slot, refs));
             }
             // Hiçbir şeyin adlandırmadığı dosya kendi yolunda kalır ya da dışarıda
-            for (name, f, wad, slot, _) in &named {
+            for (name, f, wad, slot, refs) in named.iter_mut() {
                 if name.is_some() {
                     continue;
                 }
                 if self.in_place(f, wad, slot, false, None, &blocked, &targets, &mut written_at)?
                     || self.in_place(f, wad, slot, true, None, &blocked, &targets, &mut written_at)?
                 {
+                    continue;
+                }
+                // A game BIN naming it only by its hash: it moves like a named file, that BIN follows
+                if by_hash.is_none() {
+                    let mut m: HashMap<u64, Vec<(PathBuf, u64)>> = HashMap::new();
+                    for w in &target_order {
+                        for (h, bins) in u64_refs_of(self.b, w, &others_unnamed)? {
+                            m.entry(h).or_default().extend(bins.into_iter().map(|b| (w.clone(), b)));
+                        }
+                    }
+                    by_hash = Some(m);
+                }
+                if let Some(bins) = by_hash.as_ref().and_then(|m| m.get(&f.ph)) {
+                    let synth = format!("#{:016x}.{}", f.ph, ext_of_magic(&f.data));
+                    *refs = bins.iter().map(|(w, b)| (w.clone(), *b, synth.clone())).collect();
+                    *name = Some(synth);
                     continue;
                 }
                 let mut done = false;
@@ -2112,8 +2304,8 @@ impl<'a> ModPlacer<'a> {
                 if let Some(copy_name) = self.game_name(&cw, cph)? {
                     if !self.used_slots.contains(&(wkey(&cw), cph)) {
                         self.reserve(&cw, cph);
-                        for (_, f, _, _, refs) in &moved {
-                            redirects.insert(f.ph, copy_name.clone());
+                        for (name, f, _, _, refs) in &moved {
+                            redirect(&mut redirects, f.ph, name, &copy_name);
                             game_refs.extend(refs.iter().map(|r| (r.0.to_string_lossy().to_string(), r.1)));
                         }
                         eprintln!("[WADALIGN] {}: {} dosyası oyunun {copy_name} dosyası: oraya çevrildi", self.label, moved.len());
@@ -2137,9 +2329,9 @@ impl<'a> ModPlacer<'a> {
                 to_host.push((d, moved));
                 continue;
             };
-            for (_, f, _, _, refs) in &moved {
+            for (name, f, _, _, refs) in &moved {
                 if f.ph != home.1 {
-                    redirects.insert(f.ph, home.0.clone());
+                    redirect(&mut redirects, f.ph, name, &home.0);
                     game_refs.extend(refs.iter().map(|r| (r.0.to_string_lossy().to_string(), r.1)));
                 }
             }
@@ -2181,16 +2373,17 @@ impl<'a> ModPlacer<'a> {
             self.check()?;
             if let Some(moved) = moved {
                 let first = moved[0].0.clone();
-                let mut host = self.host_file(&data, "mod|file", &first, None)?;
+                let ext = first.rsplit('.').next().unwrap_or("").to_lowercase();
+                let mut host = self.host_file(&data, "mod|file", &first, Some(&ext))?;
                 if host.is_none() {
-                    host = self.host_smaller(&data, "mod|file", &first, None)?;
+                    host = self.host_smaller(&data, "mod|file", &first, Some(&ext))?;
                 }
                 let Some(host) = host else {
                     eprintln!("[WADALIGN] {}: {first} ({} B) dışarıda kaldı: hiçbir slot tutmuyor", self.label, data.len());
                     continue;
                 };
-                for (_, f, _, _, refs) in &moved {
-                    redirects.insert(f.ph, host.clone());
+                for (name, f, _, _, refs) in &moved {
+                    redirect(&mut redirects, f.ph, name, &host);
                     game_refs.extend(refs.iter().map(|r| (r.0.to_string_lossy().to_string(), r.1)));
                 }
                 continue;
@@ -2289,6 +2482,13 @@ impl<'a> ModPlacer<'a> {
         if let Some(base) = self.b.base_wad(wad) {
             if wkey(&base) != wkey(wad) {
                 refs.extend(bin_index(self.b, &base)?.get(&ph).into_iter().flatten().map(|(b, s)| (base.clone(), *b, s.clone())));
+                // A localized voice-over pack: the base WAD's skin BINs name it under /vo/en_us/
+                if refs.is_empty()
+                    && let Some((_, loc)) = locale_match(&file_name(wad))
+                {
+                    let names = wpk_names(&*bin_index(self.b, &base)?, &loc);
+                    refs.extend(names.get(&ph).into_iter().flatten().map(|(b, s)| (base.clone(), *b, s.clone())));
+                }
             }
         }
         Ok(refs)
@@ -2532,6 +2732,250 @@ mod tests {
         raw.extend_from_slice(&[0; 4]);
         let w: HashSet<u64> = [42].into();
         assert_eq!(hash_offsets(&raw, &w), vec![(4, 42)]);
+    }
+
+    /// A fresh folder with an empty Global.wad.client.
+    fn wpk_scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wadalign-mods-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wad(&dir.join("Global.wad.client"), &[]);
+        dir
+    }
+
+    /// A WAD v3 holding *files* as (path hash, stored bytes, kind, unpacked size).
+    fn write_wad(path: &Path, files: &[(u64, Vec<u8>, u8, usize)]) {
+        let mut head = vec![0u8; 272];
+        head[..3].copy_from_slice(b"RW\x03");
+        head[268..].copy_from_slice(&(files.len() as u32).to_le_bytes());
+        let (mut toc, mut body) = (Vec::new(), Vec::new());
+        let mut off = head.len() + 32 * files.len();
+        for (ph, data, kind, usz) in files {
+            toc.extend(ph.to_le_bytes());
+            toc.extend((off as u32).to_le_bytes());
+            toc.extend((data.len() as u32).to_le_bytes());
+            toc.extend((*usz as u32).to_le_bytes());
+            toc.extend([*kind, 0, 0, 0]);
+            toc.extend(xx3(data).to_le_bytes());
+            body.extend_from_slice(data);
+            off += data.len();
+        }
+        std::fs::write(path, [head, toc, body].concat()).unwrap();
+    }
+
+    fn raw_slot(usz: usize, off: u64) -> Entry {
+        Entry { idx: 0, off, csz: usz, usz, ck: 0x0123_4567_89ab_cdef, kind: 0, dup: 0 }
+    }
+
+    fn sound_pack(len: usize) -> Arc<Vec<u8>> {
+        let mut d = b"r3d2\x01\x00\x00\x00".to_vec();
+        d.resize(len, 7);
+        Arc::new(d)
+    }
+
+    fn skin(champion: &str, n: u32) -> u64 {
+        path_hash(&format!("data/characters/{champion}/skins/skin{n}.bin"))
+    }
+
+    fn vo(locale: &str, n: u32, kind: &str) -> String {
+        format!("ASSETS/Sounds/Wwise2016/VO/{locale}/Characters/Annie/Skins/Skin{n:02}/Annie_Skin{n:02}_VO_{kind}")
+    }
+
+    #[test]
+    fn sound_packs_and_animations_by_magic() {
+        assert_eq!(ext_of_magic(&[b'r', b'3', b'd', b'2', 1, 0, 0, 0]), "wpk");
+        assert_eq!(ext_of_magic(b"r3d2anmd"), "anm");
+        assert_eq!(ext_of_magic(b"r3d2canm"), "anm");
+    }
+
+    #[test]
+    fn voice_paths_follow_the_wad_locale() {
+        let en = vo("en_US", 3, "audio.wpk");
+        assert_eq!(localized(&en, "zh_TW").as_deref(), Some(vo("zh_tw", 3, "audio.wpk").to_lowercase().as_str()));
+        assert_eq!(localized(&en, "ko_KR").as_deref(), Some(vo("ko_kr", 3, "audio.wpk").to_lowercase().as_str()));
+        assert_eq!(localized(&en, "en_US"), None);
+        assert_eq!(localized("assets/sounds/wwise2016/sfx/characters/annie/annie_sfx.wpk", "zh_TW"), None);
+        assert_eq!(localized("assets/vo/english/x.wpk", "zh_TW"), None);
+
+        let index: HashMap<u64, Vec<(u64, String)>> =
+            [vo("en_US", 3, "audio.wpk"), vo("en_US", 3, "events.bnk")].into_iter().map(|s| (path_hash(&s), vec![(skin("annie", 3), s)])).collect();
+        for locale in ["zh_TW", "ko_KR", "en_US"] {
+            let names = wpk_names(&index, locale);
+            let here = path_hash(&vo(locale, 3, "audio.wpk"));
+            assert_eq!(names.get(&here), Some(&vec![(skin("annie", 3), vo("en_US", 3, "audio.wpk"))]), "{locale}");
+            assert!(!names.contains_key(&path_hash(&vo(locale, 3, "events.bnk"))), "{locale}: banks are not packs");
+        }
+        assert_eq!(wpk_names(&index, "en_US").len(), 1);
+    }
+
+    type Names = HashMap<u64, Vec<(u64, String)>>;
+
+    /// Annie's zh_TW packs: skin0 (and its chroma skin1), skins 2-4, one named
+    /// by the root BIN, one compressed and one sharing its bytes.
+    fn annie_packs() -> (Names, Toc, HashSet<u64>) {
+        let mut index: HashMap<u64, Vec<(u64, String)>> = HashMap::new();
+        let mut name = |bin: u64, s: String| index.entry(path_hash(&s)).or_default().push((bin, s));
+        name(skin("annie", 0), vo("en_US", 0, "audio.wpk"));
+        name(skin("annie", 1), vo("en_US", 0, "audio.wpk"));
+        name(skin("annie", 2), vo("en_US", 2, "audio.wpk"));
+        name(skin("annie", 3), vo("en_US", 3, "audio.wpk"));
+        name(skin("annie", 4), vo("en_US", 4, "audio.wpk"));
+        name(skin("annie", 4), vo("en_US", 4, "extra.wpk"));
+        name(path_hash("data/characters/annie/annie.bin"), vo("en_US", 5, "audio.wpk"));
+        name(skin("annie", 6), vo("en_US", 6, "audio.wpk"));
+        name(skin("annie", 7), vo("en_US", 7, "audio.wpk"));
+        let names = wpk_names(&index, "zh_TW");
+        let mut toc = Toc::new();
+        let sizes = [(0, "audio", 50_000), (2, "audio", 9000), (3, "audio", 6000), (4, "audio", 7000), (4, "extra", 8000), (5, "audio", 5000), (6, "audio", 5000), (7, "audio", 5000)];
+        for (i, (n, kind, usz)) in sizes.into_iter().enumerate() {
+            let mut e = raw_slot(usz, 100_000 * i as u64);
+            e.kind = if n == 6 { 3 } else { 0 };
+            toc.insert(path_hash(&vo("zh_TW", n, &format!("{kind}.wpk"))), e);
+        }
+        let shared: HashSet<u64> = [100_000 * 7].into();
+        (names, toc, shared)
+    }
+
+    #[test]
+    fn pure_voice_mod_keeps_skin0_and_the_replaced_skins_packs() {
+        let (names, toc, shared) = annie_packs();
+        let replaced = path_hash(&vo("zh_TW", 4, "audio.wpk"));
+        let keep = wpk_keep(&names, "annie", &[replaced]);
+        assert_eq!(keep, [skin("annie", 0), skin("annie", 4), path_hash("data/characters/annie/annie.bin")].into());
+        let donors = wpk_donors(&names, &toc, &shared, &keep, &|ph, _| ph == replaced);
+        let got: Vec<&str> = donors.iter().map(|d| d.0.as_str()).collect();
+        assert_eq!(got, vec![vo("en_US", 3, "audio.wpk"), vo("en_US", 2, "audio.wpk")]);
+        assert_eq!(donors[0].1, path_hash(&vo("zh_TW", 3, "audio.wpk")));
+    }
+
+    #[test]
+    fn skin_mod_keeps_skin0_and_the_packs_its_skins_reach() {
+        let (names, toc, shared) = annie_packs();
+        let after: HashSet<u64> = [path_hash(&vo("en_US", 2, "audio.wpk"))].into();
+        let keep = wpk_keep(&names, "annie", &[skin("annie", 2)]);
+        assert_eq!(keep, [skin("annie", 0), path_hash("data/characters/annie/annie.bin")].into());
+        let donors = wpk_donors(&names, &toc, &shared, &keep, &|_, s| after.contains(&path_hash(s)));
+        let got: Vec<&str> = donors.iter().map(|d| d.0.as_str()).collect();
+        assert_eq!(got, vec![vo("en_US", 3, "audio.wpk"), vo("en_US", 4, "audio.wpk"), vo("en_US", 4, "extra.wpk")]);
+    }
+
+    #[test]
+    fn packs_named_by_variant_bins_are_lent_but_root_and_skin0_packs_stay() {
+        let (root, variant) = (path_hash("data/characters/annie/annie.bin"), 0x236b_9f52_3cc0_63e4);
+        let mut index: Names = HashMap::new();
+        let mut name = |bin: u64, s: String| index.entry(path_hash(&s)).or_default().push((bin, s));
+        name(skin("annie", 0), vo("en_US", 0, "audio.wpk"));
+        name(skin("annie", 35), vo("en_US", 35, "audio.wpk"));
+        name(variant, vo("en_US", 35, "audio.wpk"));
+        name(root, vo("en_US", 36, "audio.wpk"));
+        name(skin("annie", 37), vo("en_US", 37, "audio.wpk"));
+        name(root, vo("en_US", 37, "audio.wpk"));
+        name(skin("annie", 40), vo("en_US", 40, "audio.wpk"));
+        let names = wpk_names(&index, "zh_TW");
+        let mut toc = Toc::new();
+        for (i, n) in [0, 35, 36, 37, 40].into_iter().enumerate() {
+            toc.insert(path_hash(&vo("zh_TW", n, "audio.wpk")), raw_slot(10_000, 100_000 * i as u64));
+        }
+        let replaced = path_hash(&vo("zh_TW", 40, "audio.wpk"));
+        let keep = wpk_keep(&names, "annie", &[replaced]);
+        let donors = wpk_donors(&names, &toc, &HashSet::new(), &keep, &|ph, _| ph == replaced);
+        let got: Vec<&str> = donors.iter().map(|d| d.0.as_str()).collect();
+        assert_eq!(got, vec![vo("en_US", 35, "audio.wpk")]);
+        assert_eq!(keep, [skin("annie", 0), root, skin("annie", 40)].into());
+    }
+
+    #[test]
+    fn sound_packs_are_lent_only_from_the_targeted_locale_wad() {
+        use super::super::bintree::{BinObject, Field};
+        let dir = wpk_scratch("locales");
+        let (base, en, zh) = (dir.join("Annie.wad.client"), dir.join("Annie.en_US.wad.client"), dir.join("Annie.zh_TW.wad.client"));
+        let fields = [3, 4].map(|n| Field { name: n, value: Value { kind: STRING, data: Data::Raw(vo("en_US", n, "audio.wpk").into_bytes()) } });
+        let obj = BinObject { path_hash: 1, class_hash: 2, fields: fields.to_vec() };
+        let bin = PropBin { version: 3, dependencies: Vec::new(), classes: vec![2], objects: vec![encode_object(&obj).unwrap()] }.to_bytes();
+        write_wad(&base, &[(skin("annie", 3), make_frame_hint(&bin, 3, bin.len()).unwrap(), 3, bin.len())]);
+        let pack = |ph: u64, len: usize| (ph, sound_pack(len).to_vec(), 0, len);
+        write_wad(&en, &[pack(path_hash(&vo("en_US", 3, "audio.wpk")), 6000), pack(path_hash(&vo("en_US", 4, "audio.wpk")), 5000)]);
+        write_wad(&zh, &[pack(path_hash(&vo("zh_TW", 3, "audio.wpk")), 3000), pack(path_hash(&vo("zh_TW", 4, "audio.wpk")), 2000)]);
+        let mut b = PatchBuilder::new(&dir, None, None).unwrap();
+        let mut placer = ModPlacer::new(&mut b, HashSet::new(), HashSet::new(), "test", false);
+        let modm: HashMap<u64, Arc<Vec<u8>>> = [(path_hash(&vo("en_US", 0, "audio.wpk")), sound_pack(1000))].into();
+        let wads = [base.clone(), en.clone(), zh.clone()];
+        let lent = placer.freed_packs("annie", &wads, &modm, &[], None, &[wkey(&en)].into()).unwrap();
+        let got: Vec<(String, u64)> = lent.iter().map(|r| (wkey(&r.3), r.2.usz as u64)).collect();
+        assert_eq!(got, vec![(wkey(&en), 5000), (wkey(&en), 6000)]);
+        let lone = placer.freed_packs("annie", &[base.clone(), zh.clone()], &modm, &[], None, &HashSet::new()).unwrap();
+        assert_eq!(lone.iter().map(|r| r.2.usz).collect::<Vec<_>>(), vec![2000, 3000]);
+        assert!(placer.freed_packs("annie", &wads, &modm, &[], None, &HashSet::new()).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sound_packs_take_the_best_fitting_lent_pack() {
+        let dir = wpk_scratch("wpk");
+        let wad = dir.join("Annie.zh_TW.wad.client");
+        let mut b = PatchBuilder::new(&dir, None, None).unwrap();
+        let mut placer = ModPlacer::new(&mut b, HashSet::new(), HashSet::new(), "test", false);
+        let row = |name: &str, usz: usize, off: u64| (name.to_string(), path_hash(name), raw_slot(usz, off), wad.clone());
+        placer.lent_packs = vec![row("big.wpk", 9000, 0), row("fit.wpk", 4000, 9000), row("small.wpk", 3000, 13_000)];
+        let pack = sound_pack(1000);
+        assert_eq!(placer.host_file(&pack, "test", "a.wpk", Some("wpk")).unwrap().as_deref(), Some("fit.wpk"));
+        let (w, slot, bytes) = placer.chunks[0].clone();
+        assert_eq!((wkey(&w), slot.usz, bytes.len()), (wkey(&wad), 4000, 4000));
+        assert_eq!((&bytes[..pack.len()], xx3(&bytes)), (&pack[..], slot.ck));
+        assert!(placer.used_slots.contains(&(wkey(&wad), path_hash("fit.wpk"))));
+        assert_eq!(placer.host_file(&pack, "test", "b.wpk", Some("wpk")).unwrap().as_deref(), Some("big.wpk"));
+        assert_eq!(placer.host_file(&pack, "test", "c.wpk", Some("wpk")).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sound_packs_never_take_font_slots() {
+        let dir = wpk_scratch("ttf");
+        let mut b = PatchBuilder::new(&dir, None, None).unwrap();
+        let font = "assets/ux/fonts/other.ttf";
+        let pool = b.host_pool().unwrap().with_slots(vec![(font.into(), path_hash(font), raw_slot(1 << 16, 0), dir.join("UI.wad.client"))], None, true);
+        let mut placer = ModPlacer::new(&mut b, HashSet::new(), HashSet::new(), "test", false);
+        placer.pool = Some(Arc::new(pool));
+        assert_eq!(placer.host_file(&sound_pack(1000), "test", "a.wpk", None).unwrap(), None);
+        assert!(placer.chunks.is_empty());
+        assert_eq!(placer.host_file(&Arc::new(vec![9u8; 1000]), "test", "a.dat", None).unwrap().as_deref(), Some(font));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn game_bins_naming_a_file_only_by_hash_are_rewritten() {
+        use super::super::bintree::{BinObject, Field};
+        let dir = wpk_scratch("u64");
+        let wad = dir.join("Annie.wad.client");
+        let file = path_hash("assets/characters/annie/skins/base/annie_tx_cm.tex");
+        let obj = BinObject { path_hash: 1, class_hash: 2, fields: vec![Field { name: 3, value: Value { kind: FILE, data: Data::Raw(file.to_le_bytes().to_vec()) } }] };
+        let bin = PropBin { version: 3, dependencies: Vec::new(), classes: vec![2], objects: vec![encode_object(&obj).unwrap()] }.to_bytes();
+        let packed = make_frame_hint(&bin, 3, bin.len()).unwrap();
+        let bin_ph = skin("annie", 0);
+        write_wad(&wad, &[(bin_ph, packed, 3, bin.len()), (file, vec![0; 64], 0, 64)]);
+        let mut b = PatchBuilder::new(&dir, None, None).unwrap();
+        let wanted: HashSet<u64> = [file, 99].into();
+        let refs = u64_refs_of(&mut b, &wad, &wanted).unwrap();
+        assert_eq!(refs, [(file, vec![bin_ph])].into());
+
+        let host = "assets/x/host.tex";
+        let out = repointed(&bin, &[(file, host.to_string())].into()).unwrap();
+        assert_eq!(hash_offsets(&out, &[path_hash(host)].into()).len(), 1);
+        assert!(hash_offsets(&out, &[file].into()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_localized_name_redirects_the_path_the_game_bin_holds() {
+        let mut r = HashMap::new();
+        let ph = path_hash(&vo("zh_TW", 0, "audio.wpk"));
+        redirect(&mut r, ph, &vo("en_US", 0, "audio.wpk"), &vo("en_US", 3, "audio.wpk"));
+        assert_eq!(r.len(), 2);
+        assert_eq!(r.get(&path_hash(&vo("en_US", 0, "audio.wpk"))), Some(&vo("en_US", 3, "audio.wpk")));
+        let mut plain = HashMap::new();
+        redirect(&mut plain, path_hash("a/b.tex"), "a/b.tex", "c/d.tex");
+        redirect(&mut plain, 7, "#0000000000000007.tex", "c/d.tex");
+        assert_eq!(plain.len(), 2);
     }
 
     /// Gerçek oyun dosyalarıyla, yalnız okuyarak: WADALIGN_FINAL ve
