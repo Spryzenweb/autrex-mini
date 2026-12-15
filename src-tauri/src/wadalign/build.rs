@@ -69,6 +69,26 @@ pub(super) fn map_events_donors(map: Option<i64>) -> &'static [(&'static str, &'
     }
 }
 
+/// Map donor groups for hosted banks: explicit maps write only that map's WAD,
+/// while `None` uses the intersection of Map11 and Map12 whitelists so a hosted
+/// bank works in both Summoner's Rift / Practice Tool (Map11) and ARAM (Map12).
+/// Note: modes whose map WAD does not carry these paths (e.g. Arena Map30) will
+/// silently fail to load the relocated bank in Wwise without crashing.
+pub(super) fn map_bank_donor_groups(map: Option<i64>) -> Vec<(&'static str, Vec<&'static str>)> {
+    if map.is_some() {
+        return map_events_donors(map).iter().map(|(rel, path)| (*path, vec![*rel])).collect();
+    }
+    let m11 = map_events_donors(Some(11));
+    let m12 = map_events_donors(Some(12));
+    let mut out = Vec::new();
+    for (rel11, path) in m11 {
+        if let Some((rel12, _)) = m12.iter().find(|(_, p)| *p == *path) {
+            out.push((*path, vec![*rel11, *rel12]));
+        }
+    }
+    out
+}
+
 /// Haritaya göre, paketin ortak bankları için boş slotlar. Ödünç yol bankın
 /// kendi yolu kadar uzun olmalı: harita BIN'inde boyut değişmez.
 fn shared_bank_donors(map: Option<i64>) -> &'static [(&'static str, &'static str)] {
@@ -1040,52 +1060,79 @@ impl PatchBuilder {
                 return Err(BuildError::Unsupported(format!("bank {ph:#018x}: skin0.bin does not name it")));
             };
             // Adaylar: kendi slotu, şampiyonun başka _events slotları, haritanınkiler
-            let own: Vec<(PathBuf, String)> = if wname.to_lowercase() == file_name(&champ_wad).to_lowercase() {
-                vec![(champ_wad.clone(), orig_path.clone())]
+            let own: Vec<(Vec<PathBuf>, String)> = if wname.to_lowercase() == file_name(&champ_wad).to_lowercase() {
+                vec![(vec![champ_wad.clone()], orig_path.clone())]
             } else {
                 vec![]
             };
-            let lent: Vec<(PathBuf, String)> = champ_events
+            let lent: Vec<(Vec<PathBuf>, String)> = champ_events
                 .iter()
                 .filter(|p| {
                     p.to_lowercase() != orig_path.to_lowercase()
                         && (!contains(&referenced, &latin1(&p.to_lowercase())) || moved_out.contains(&p.to_lowercase()))
                 })
-                .map(|p| (champ_wad.clone(), p.clone()))
+                .map(|p| (vec![champ_wad.clone()], p.clone()))
                 .collect();
-            let on_map: Vec<(PathBuf, String)> = map_events_donors(self.map_id)
-                .iter()
-                .map(|(rel, p)| (self.final_dir.join(rel), p.to_string()))
+            let on_map: Vec<(Vec<PathBuf>, String)> = map_bank_donor_groups(self.map_id)
+                .into_iter()
+                .filter_map(|(p, rels)| {
+                    let wads: Vec<PathBuf> = rels.into_iter().map(|rel| self.final_dir.join(rel)).filter(|w| w.exists()).collect();
+                    (!wads.is_empty()).then_some((wads, p.to_string()))
+                })
                 .collect();
-            let mut candidates: Vec<(PathBuf, String, u64, Entry)> = Vec::new();
+            let mut candidates: Vec<(String, u64, Vec<(PathBuf, Entry)>)> = Vec::new();
             for tier in [own, lent, on_map] {
                 let mut rows = Vec::new();
-                for (wad_path, p) in tier {
+                for (wads, p) in tier {
                     let sph = path_hash(&p);
-                    if let Some(e) = self.free_slot(&wad_path, sph, dec.len(), &used_slots)? {
-                        rows.push((e.usz, wad_path, p, sph, e));
+                    let mut targets = Vec::with_capacity(wads.len());
+                    for wad_path in wads {
+                        if let Some(e) = self.free_slot(&wad_path, sph, dec.len(), &used_slots)? {
+                            targets.push((wad_path, e));
+                        } else {
+                            targets.clear();
+                            break;
+                        }
+                    }
+                    if !targets.is_empty() {
+                        let max_usz = targets.iter().map(|(_, e)| e.usz).max().unwrap_or(0);
+                        rows.push((max_usz, p, sph, targets));
                     }
                 }
                 rows.sort_by_key(|r| r.0);
-                candidates.extend(rows.into_iter().map(|r| (r.1, r.2, r.3, r.4)));
+                candidates.extend(rows.into_iter().map(|r| (r.1, r.2, r.3)));
             }
             let mut hosted = None;
-            for (wad_path, target, sph, slot) in candidates {
-                match aligned_bnk(dec, &slot, &target, &format!("{}|bnk|{sph}", file_name(&wad_path)), &check) {
-                    Ok(data) => {
-                        hosted = Some((wad_path, target, sph, slot, data));
-                        break;
+            for (target, sph, targets) in candidates {
+                let mut built: Vec<(PathBuf, Entry, Arc<Vec<u8>>)> = Vec::with_capacity(targets.len());
+                let mut ok = true;
+                for (wad_path, slot) in targets {
+                    if let Some((_, _, prev)) = built.iter().find(|(_, s, _)| (s.csz, s.usz, s.ck, s.kind) == (slot.csz, slot.usz, slot.ck, slot.kind)) {
+                        built.push((wad_path, slot, prev.clone()));
+                        continue;
                     }
-                    Err(BuildError::Cancelled) => return Err(BuildError::Cancelled),
-                    Err(_) => continue,
+                    match aligned_bnk(dec, &slot, &target, &format!("{}|bnk|{sph}", file_name(&wad_path)), &check) {
+                        Ok(data) => built.push((wad_path, slot, data)),
+                        Err(BuildError::Cancelled) => return Err(BuildError::Cancelled),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && !built.is_empty() {
+                    hosted = Some((target, sph, built));
+                    break;
                 }
             }
-            let Some((wad_path, target, sph, slot, data)) = hosted else {
+            let Some((target, sph, built)) = hosted else {
                 eprintln!("[WADALIGN] {label}: {orig_path} bankı sığmadı, oyunun kendi sesi çalar");
                 continue;
             };
-            used_slots.insert((wkey(&wad_path), sph));
-            chunks.push((wad_path, slot, data));
+            for (wad_path, slot, data) in built {
+                used_slots.insert((wkey(&wad_path), sph));
+                chunks.push((wad_path, slot, data));
+            }
             if target.to_lowercase() != orig_path.to_lowercase() {
                 replacements.insert(orig_path.clone(), target);
                 moved_out.insert(orig_path.to_lowercase());
@@ -1439,5 +1486,125 @@ mod tests {
         let raw = b"\x10\x00DATA/Characters/Annie/Skins/Skin0.bin\x00\x05ASSETS/x.tex.bin.dds junk/ab.cd/ef.bnk";
         let found: Vec<String> = find_paths(raw, 8, 180, &["bin", "dds", "bnk"]).iter().map(|m| from_latin1(m)).collect();
         assert_eq!(found, vec!["DATA/Characters/Annie/Skins/Skin0.bin", "ASSETS/x.tex.bin.dds", "junk/ab.cd/ef.bnk"]);
+    }
+
+    #[test]
+    fn map_bank_donor_groups_cover_explicit_and_shared_maps() {
+        let m11 = map_bank_donor_groups(Some(11));
+        assert_eq!(m11.len(), 3);
+        assert!(m11.iter().all(|(_, wads)| wads == &vec!["Maps/Shipping/Map11.wad.client"]));
+
+        let m12 = map_bank_donor_groups(Some(12));
+        assert_eq!(m12.len(), 5);
+        assert!(m12.iter().all(|(_, wads)| wads == &vec!["Maps/Shipping/Map12.wad.client"]));
+
+        assert!(map_bank_donor_groups(Some(30)).is_empty());
+
+        let shared = map_bank_donor_groups(None);
+        let paths: Vec<&str> = shared.iter().map(|(p, _)| *p).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "assets/sounds/wwise2016/sfx/shared/items_sightward_skin09_events.bnk",
+                "assets/sounds/wwise2016/sfx/shared/env_map11_bloom2025_events.bnk",
+            ]
+        );
+        for (_, wads) in &shared {
+            assert_eq!(wads, &vec!["Maps/Shipping/Map11.wad.client", "Maps/Shipping/Map12.wad.client"]);
+        }
+    }
+
+    #[test]
+    fn place_skin_twin_writes_events_bank_across_shared_maps_when_map_id_none() {
+        use super::super::bintree::{encode_object, BinObject, Data, Field, Value, STRING};
+        use super::super::wad::make_frame;
+
+        let write_wad = |path: &Path, files: &[(u64, Vec<u8>, u8, usize)]| {
+            let mut head = vec![0u8; 272];
+            head[..3].copy_from_slice(b"RW\x03");
+            head[268..].copy_from_slice(&(files.len() as u32).to_le_bytes());
+            let (mut toc, mut body) = (Vec::new(), Vec::new());
+            let mut off = head.len() + 32 * files.len();
+            for (ph, data, kind, usz) in files {
+                toc.extend(ph.to_le_bytes());
+                toc.extend((off as u32).to_le_bytes());
+                toc.extend((data.len() as u32).to_le_bytes());
+                toc.extend((*usz as u32).to_le_bytes());
+                toc.extend([*kind, 0, 0, 0]);
+                toc.extend(xx3(data).to_le_bytes());
+                body.extend_from_slice(data);
+                off += data.len();
+            }
+            std::fs::write(path, [head, toc, body].concat()).unwrap();
+        };
+        let bnk = |id: u32, payload_len: usize, fill: u8| {
+            let mut out = Vec::with_capacity(40 + payload_len);
+            out.extend_from_slice(b"BKHD");
+            out.extend_from_slice(&24u32.to_le_bytes());
+            out.extend_from_slice(&145u32.to_le_bytes());
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&[0u8; 16]);
+            out.extend_from_slice(b"DATA");
+            out.extend_from_slice(&(payload_len as u32).to_le_bytes());
+            out.resize(out.len() + payload_len, fill);
+            out
+        };
+
+        let dir = std::env::temp_dir().join(format!("wadalign-skin-shared-events-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let champs = dir.join("Champions");
+        let shipping = dir.join("Maps").join("Shipping");
+        std::fs::create_dir_all(&champs).unwrap();
+        std::fs::create_dir_all(&shipping).unwrap();
+
+        let g_dummy: Vec<u8> = (0u32..32_768).map(|i| ((i.wrapping_mul(2654435761)) >> 24) as u8).collect();
+        let g_z = make_frame(&g_dummy, 1).unwrap();
+        write_wad(&dir.join("Global.wad.client"), &[(path_hash(GLOBAL_BORROW_SLOTS[0]), g_z, 3, g_dummy.len())]);
+
+        let orig_ev = "ASSETS/Sounds/Wwise2016/SFX/Characters/Annie/Skins/Base/Annie_Base_SFX_events.bnk";
+        let donor_ev = "assets/sounds/wwise2016/sfx/shared/env_map11_bloom2025_events.bnk";
+        let skin0_ph = path_hash("data/characters/annie/skins/skin0.bin");
+        let mut fields = vec![Field { name: 1, value: Value { kind: STRING, data: Data::Raw(orig_ev.as_bytes().to_vec()) } }];
+        for i in 0u32..80 {
+            let s = format!("assets/characters/annie/pad_{i:03}_{:08x}.tex", i.wrapping_mul(2654435761));
+            fields.push(Field { name: i + 2, value: Value { kind: STRING, data: Data::Raw(s.into_bytes()) } });
+        }
+        let obj = BinObject { path_hash: 1, class_hash: 2, fields };
+        let skin0_bytes = PropBin { version: 3, dependencies: Vec::new(), classes: vec![2], objects: vec![encode_object(&obj).unwrap()] }.to_bytes();
+        let skin0_z = make_frame(&skin0_bytes, -5).unwrap();
+        let small_ev = bnk(wwise_hash("Annie_Base_SFX_events"), 100, 0x11);
+        let small_ev_z = make_frame(&small_ev, 3).unwrap();
+        write_wad(
+            &champs.join("Annie.wad.client"),
+            &[
+                (skin0_ph, skin0_z, 3, skin0_bytes.len()),
+                (path_hash(orig_ev), small_ev_z, 3, small_ev.len()),
+            ],
+        );
+
+        let big_donor: Vec<u8> = (0u32..24_000).map(|i| ((i.wrapping_mul(1664525).wrapping_add(1013904223)) >> 24) as u8).collect();
+        let big_donor_z = make_frame(&big_donor, 1).unwrap();
+        let m11 = shipping.join("Map11.wad.client");
+        let m12 = shipping.join("Map12.wad.client");
+        write_wad(&m11, &[(path_hash(donor_ev), big_donor_z.clone(), 3, big_donor.len())]);
+        write_wad(&m12, &[(path_hash(donor_ev), big_donor_z, 3, big_donor.len())]);
+
+        let mod_ev = bnk(wwise_hash("Annie_Base_SFX_events"), 4_000, 0x55);
+        let pkg = Package {
+            champion: "Annie".into(),
+            files: vec![
+                (skin0_ph, "Annie.wad.client".into(), skin0_bytes),
+                (path_hash(orig_ev), "Annie.wad.client".into(), mod_ev),
+            ],
+        };
+
+        let mut b = PatchBuilder::new(&dir, None, None).unwrap();
+        let placed = b.place(&pkg, "annie-skin").unwrap();
+        let wads: HashSet<String> = placed.chunks.iter().map(|(w, _, _)| wkey(w)).collect();
+        assert!(wads.contains(&wkey(&m11)), "place_skin must write Map11 donor");
+        assert!(wads.contains(&wkey(&m12)), "place_skin must write Map12 donor");
+        assert!(placed.used_slots.contains(&(wkey(&m11), path_hash(donor_ev))));
+        assert!(placed.used_slots.contains(&(wkey(&m12), path_hash(donor_ev))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,7 +20,7 @@ const MAGIC: &[u8; 5] = b"RWPL1";
 const MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 const DISK_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 /// Yerleştirme kurallarının sürümü: kurallar değişince eski planlar kullanılmaz
-pub const RULES: u32 = 12;
+pub const RULES: u32 = 13;
 /// Kostüm kurallarının kendi sürümü, indirilen kostüm paketleri için (adı
 /// kostüm/kroma kimliği olanlar): değişince yalnız onların yerleşimleri
 /// yeniden yapılır. 2: 0.1–0.2 sürümleri bazılarını genel mod kurallarıyla
