@@ -493,6 +493,9 @@ fn bin_index(b: &mut PatchBuilder, wad: &Path) -> BResult<Arc<HashMap<u64, Vec<(
             continue;
         }
         let chunk = read_chunk(&mut f, e)?;
+        if holds_patch(&chunk) {
+            return Err(BuildError::GameFilesPatched(format!("{} still holds a patch (slot at {})", file_name(wad), e.off)));
+        }
         if chunk.len() < 4 || starts_with(&chunk, 4) != b"PROP" {
             continue;
         }
@@ -1655,7 +1658,10 @@ impl<'a> ModPlacer<'a> {
                     let Some(e) = toc.get(&ph) else { continue };
                     if e.kind == 3 && e.usz <= MAX_SCANNED_BIN {
                         let chunk = read_at(w, e.off, e.csz)?;
-                        if starts_with(&chunk, 4) == b"PROP" && !holds_patch(&chunk) {
+                        if holds_patch(&chunk) {
+                            return Err(BuildError::GameFilesPatched(format!("{} still holds a patch (slot at {})", file_name(w), e.off)));
+                        }
+                        if starts_with(&chunk, 4) == b"PROP" {
                             v = decompress(&chunk).ok().map(Arc::new);
                         }
                     }
@@ -2532,6 +2538,150 @@ mod tests {
         raw.extend_from_slice(&[0; 4]);
         let w: HashSet<u64> = [42].into();
         assert_eq!(hash_offsets(&raw, &w), vec![(4, 42)]);
+    }
+
+    fn write_test_wad(path: &Path, files: &[(u64, Vec<u8>, u8, usize)]) {
+        let mut head = vec![0u8; 272];
+        head[..3].copy_from_slice(b"RW\x03");
+        head[268..].copy_from_slice(&(files.len() as u32).to_le_bytes());
+        let (mut toc, mut body) = (Vec::new(), Vec::new());
+        let mut off = head.len() + 32 * files.len();
+        for (ph, data, kind, usz) in files {
+            toc.extend(ph.to_le_bytes());
+            toc.extend((off as u32).to_le_bytes());
+            toc.extend((data.len() as u32).to_le_bytes());
+            toc.extend((*usz as u32).to_le_bytes());
+            toc.extend([*kind, 0, 0, 0]);
+            toc.extend(xx3(data).to_le_bytes());
+            body.extend_from_slice(data);
+            off += data.len();
+        }
+        std::fs::write(path, [head, toc, body].concat()).unwrap();
+    }
+
+    fn prop_bin_with_strings(paths: &[&str]) -> Vec<u8> {
+        use super::super::bintree::{BinObject, Field};
+        let fields: Vec<Field> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Field { name: (i + 1) as u32, value: Value { kind: STRING, data: Data::Raw(s.as_bytes().to_vec()) } })
+            .collect();
+        let obj = BinObject { path_hash: 1, class_hash: 2, fields };
+        PropBin { version: 3, dependencies: Vec::new(), classes: vec![2], objects: vec![encode_object(&obj).unwrap()] }.to_bytes()
+    }
+
+    #[test]
+    fn bin_index_rejects_patched_chunk_without_poisoning_cache() {
+        let dir = std::env::temp_dir().join(format!("wadalign-bin-idx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let champs = dir.join("Champions");
+        std::fs::create_dir_all(&champs).unwrap();
+        write_test_wad(&dir.join("Global.wad.client"), &[]);
+
+        let skin0_ph = path_hash("data/characters/annie/skins/skin0.bin");
+        let skin1_ph = path_hash("data/characters/annie/skins/skin1.bin");
+        let mesh0 = "assets/characters/annie/skins/base/annie_base_mesh.skn";
+        let mesh1 = "assets/characters/annie/skins/skin01/annie_skin01_mesh.skn";
+        // Make clean skin0 large enough to give room for a patched stub aligned to the exact same slot.
+        let mut skin0_paths: Vec<String> = vec![mesh0.to_string()];
+        for i in 0..80 {
+            skin0_paths.push(format!("assets/characters/annie/skins/base/extra_texture_{i:03}_variant_{:04}.tex", i * 37));
+        }
+        let skin0_refs: Vec<&str> = skin0_paths.iter().map(String::as_str).collect();
+        let clean_skin0 = prop_bin_with_strings(&skin0_refs);
+        let clean_skin1 = prop_bin_with_strings(&[mesh1]);
+        let clean_skin0_z = make_frame_hint(&clean_skin0, 3, clean_skin0.len()).unwrap();
+        let clean_skin1_z = make_frame_hint(&clean_skin1, 3, clean_skin1.len()).unwrap();
+
+        let wad = champs.join("Annie.wad.client");
+        write_test_wad(&wad, &[(skin0_ph, clean_skin0_z.clone(), 3, clean_skin0.len()), (skin1_ph, clean_skin1_z.clone(), 3, clean_skin1.len())]);
+        let clean_bytes = std::fs::read(&wad).unwrap();
+        let clean_toc = toc_id(&wad).unwrap();
+
+        // Patch skin0 in-place with an aligned empty stub (same TOC, same slot csz/ck, holds_patch == true).
+        let slot0 = cached_toc(&wad).unwrap()[&skin0_ph];
+        let stub = PropBin { version: 3, dependencies: vec![b"global/hosted.bin".to_vec()], classes: Vec::new(), objects: Vec::new() }.to_bytes();
+        let patched_skin0 = super::super::build::aligned(&pad_prop_exact(&stub, slot0.usz, 100).unwrap(), &slot0, "test|stub", 3, &|| Ok(())).unwrap();
+        assert!(holds_patch(&patched_skin0));
+        let mut patched_bytes = clean_bytes.clone();
+        patched_bytes[slot0.off as usize..slot0.off as usize + slot0.csz].copy_from_slice(&patched_skin0);
+        std::fs::write(&wad, &patched_bytes).unwrap();
+        assert_eq!(toc_id(&wad).unwrap(), clean_toc);
+
+        // Scanning the patched WAD must fail fast with GameFilesPatched and NOT poison BIN_INDEX.
+        let mut b = PatchBuilder::new(&dir, None, None).unwrap();
+        let err = bin_index(&mut b, &wad).unwrap_err();
+        assert!(matches!(err, BuildError::GameFilesPatched(_)), "expected GameFilesPatched, got {err:?}");
+
+        // After restoring clean bytes (identical toc_id), bin_index must return the full clean index.
+        std::fs::write(&wad, &clean_bytes).unwrap();
+        let idx = bin_index(&mut b, &wad).unwrap();
+        assert!(idx.contains_key(&path_hash(mesh0)), "restored skin0 strings missing (cache was poisoned)");
+        assert!(idx.contains_key(&path_hash(mesh1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bin_index_rejects_patched_non_prop_chunk() {
+        let dir = std::env::temp_dir().join(format!("wadalign-bin-idx-nonprop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let champs = dir.join("Champions");
+        std::fs::create_dir_all(&champs).unwrap();
+        write_test_wad(&dir.join("Global.wad.client"), &[]);
+
+        let tex_ph = path_hash("assets/characters/annie/skins/base/annie_base_tx.tex");
+        let clean_tex: Vec<u8> = (0..4096u32).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        let clean_tex_z = make_frame_hint(&clean_tex, 3, clean_tex.len()).unwrap();
+        let wad = champs.join("Annie.wad.client");
+        write_test_wad(&wad, &[(tex_ph, clean_tex_z, 3, clean_tex.len())]);
+
+        let slot = cached_toc(&wad).unwrap()[&tex_ph];
+        let payload = vec![0x55u8; slot.usz];
+        let patched_tex = super::super::build::aligned(&payload, &slot, "test|tex", 3, &|| Ok(())).unwrap();
+        assert!(holds_patch(&patched_tex));
+        let mut bytes = std::fs::read(&wad).unwrap();
+        bytes[slot.off as usize..slot.off as usize + slot.csz].copy_from_slice(&patched_tex);
+        std::fs::write(&wad, &bytes).unwrap();
+
+        let mut b = PatchBuilder::new(&dir, None, None).unwrap();
+        let err = bin_index(&mut b, &wad).unwrap_err();
+        assert!(matches!(err, BuildError::GameFilesPatched(_)), "expected GameFilesPatched, got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn freed_slots_rejects_patched_game_bin() {
+        let dir = std::env::temp_dir().join(format!("wadalign-freed-patched-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let champs = dir.join("Champions");
+        std::fs::create_dir_all(&champs).unwrap();
+        write_test_wad(&dir.join("Global.wad.client"), &[]);
+
+        let skin0_ph = path_hash("data/characters/annie/skins/skin0.bin");
+        let mut skin0_paths: Vec<String> = Vec::new();
+        for i in 0..80 {
+            skin0_paths.push(format!("assets/characters/annie/skins/base/extra_{i:03}_{:04}.tex", i * 53));
+        }
+        let skin0_refs: Vec<&str> = skin0_paths.iter().map(String::as_str).collect();
+        let clean_skin0 = prop_bin_with_strings(&skin0_refs);
+        let clean_skin0_z = make_frame_hint(&clean_skin0, 3, clean_skin0.len()).unwrap();
+
+        let wad = champs.join("Annie.wad.client");
+        write_test_wad(&wad, &[(skin0_ph, clean_skin0_z, 3, clean_skin0.len())]);
+        let slot0 = cached_toc(&wad).unwrap()[&skin0_ph];
+        let stub = PropBin { version: 3, dependencies: Vec::new(), classes: Vec::new(), objects: Vec::new() }.to_bytes();
+        let patched_skin0 = super::super::build::aligned(&pad_prop_exact(&stub, slot0.usz, 100).unwrap(), &slot0, "test|freed", 3, &|| Ok(())).unwrap();
+        let mut bytes = std::fs::read(&wad).unwrap();
+        bytes[slot0.off as usize..slot0.off as usize + slot0.csz].copy_from_slice(&patched_skin0);
+        std::fs::write(&wad, &bytes).unwrap();
+
+        let mut b = PatchBuilder::new(&dir, None, None).unwrap();
+        let mut placer = ModPlacer::new(&mut b, HashSet::new(), HashSet::new(), "test", false);
+        let modm: HashMap<u64, Arc<Vec<u8>>> = [(skin0_ph, Arc::new(prop_bin_with_strings(&["assets/a.tex"])))].into();
+        let champs_set: BTreeSet<String> = ["annie".to_string()].into();
+        let err = placer.freed_slots(&modm, &HashMap::new(), &champs_set).unwrap_err();
+        assert!(matches!(err, BuildError::GameFilesPatched(_)), "expected GameFilesPatched, got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Gerçek oyun dosyalarıyla, yalnız okuyarak: WADALIGN_FINAL ve
