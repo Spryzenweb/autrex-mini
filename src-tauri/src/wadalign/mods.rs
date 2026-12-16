@@ -20,7 +20,7 @@
 //! yerleşim önbelleği.
 
 use super::bintree::{decode_object, encode_object, fnv1a, rewrite_paths, Data, Value, FILE, LIST, LIST2, MAP, STRING};
-use super::build::{aligned_bnk, layer_order, map_events_donors, wkey, zip_read, BResult, BuildError, Check, MapBin, PatchBuilder};
+use super::build::{aligned_bnk, layer_order, map_bank_donor_groups, wkey, zip_read, BResult, BuildError, Check, MapBin, PatchBuilder};
 use super::propbin::{from_latin1, pad_bnk_exact, pad_prop_exact, retarget_play_actions, split_prop, wwise_hash, PropBin};
 use super::textures::{bgra_tex_as_dxt5, smaller_textures, tex_as_dds, tex_info, TEX_BGRA8, TEX_DXT5, TEX_HEADER};
 use super::wad::{
@@ -1289,39 +1289,71 @@ impl<'a> ModPlacer<'a> {
         let kind = bank_kind(name);
         let base = name.to_lowercase().rsplit('/').next().unwrap_or("").to_string();
         let hosts = self.hosts()?;
-        let mut tiers: Vec<(u8, Row)> = Vec::new();
-        tiers.extend(hosts.slots.iter().filter(|r| r.0.to_lowercase().ends_with(kind)).map(|r| (0, r.clone())));
-        tiers.extend(self.lent_banks.iter().filter(|r| r.0.to_lowercase().ends_with(kind)).map(|r| (1, r.clone())));
+        let mut tiers: Vec<(u8, String, u64, Vec<(PathBuf, Entry)>)> = Vec::new();
+        tiers.extend(hosts.slots.iter().filter(|r| r.0.to_lowercase().ends_with(kind)).map(|r| (0, r.0.clone(), r.1, vec![(r.3.clone(), r.2)])));
+        tiers.extend(self.lent_banks.iter().filter(|r| r.0.to_lowercase().ends_with(kind)).map(|r| (1, r.0.clone(), r.1, vec![(r.3.clone(), r.2)])));
         if BANK_KINDS.contains(&kind) {
-            for (rel, path) in map_events_donors(self.b.map_id) {
-                let path = format!("{}{kind}", &path[..path.len() - "_events.bnk".len()]);
-                let wad = self.b.final_dir.join(rel);
-                if !wad.exists() {
+            for (donor_path, rels) in map_bank_donor_groups(self.b.map_id) {
+                let path = format!("{}{kind}", &donor_path[..donor_path.len() - "_events.bnk".len()]);
+                let ph = path_hash(&path);
+                let existing: Vec<PathBuf> = rels.into_iter().map(|rel| self.b.final_dir.join(rel)).filter(|w| w.exists()).collect();
+                if existing.is_empty() {
                     continue;
                 }
-                let (toc, shared) = self.b.slots(&wad)?;
-                let ph = path_hash(&path);
-                if let Some(e) = toc.get(&ph).filter(|e| e.dup == 0 && !shared.contains(&e.off)) {
-                    tiers.push((2, (path, ph, *e, wad)));
+                let mut targets = Vec::with_capacity(existing.len());
+                for wad in existing {
+                    let (toc, shared) = self.b.slots(&wad)?;
+                    if let Some(e) = toc.get(&ph).filter(|e| e.dup == 0 && !shared.contains(&e.off)) {
+                        targets.push((wad, *e));
+                    } else {
+                        targets.clear();
+                        break;
+                    }
+                }
+                if !targets.is_empty() {
+                    tiers.push((2, path, ph, targets));
                 }
             }
         }
-        tiers.retain(|(_, r)| matches!(r.2.kind, 0 | 3) && r.2.usz >= data.len());
-        tiers.sort_by_key(|(t, r)| (r.0.to_lowercase().rsplit('/').next().unwrap_or("") != base, *t, r.2.usz));
+        tiers.retain(|(_, _, _, ts)| !ts.is_empty() && ts.iter().all(|(_, e)| matches!(e.kind, 0 | 3) && e.usz >= data.len()));
+        tiers.sort_by_key(|(t, path, _, ts)| {
+            (path.to_lowercase().rsplit('/').next().unwrap_or("") != base, *t, ts.iter().map(|(_, e)| e.usz).max().unwrap_or(0))
+        });
         let check = checker(self.b.cancelled.clone());
-        for (_, (path, ph, slot, wad)) in tiers {
-            if !self.free_in(&hosts, &wad, ph) {
+        for (_, path, ph, targets) in tiers {
+            if !targets.iter().all(|(wad, _)| self.free_in(&hosts, wad, ph)) {
                 continue;
             }
             let k = format!("{key}|{ph}");
-            let r = if slot.kind == 0 { aligned_raw_bnk(data, &slot, Some(&path), &k) } else { aligned_bnk(data, &slot, &path, &k, &check) };
-            let aligned = match r {
-                Ok(a) => a,
-                Err(e) if misfit(&e) => continue,
-                Err(e) => return Err(e),
-            };
-            self.claim(&hosts, &wad, ph);
-            self.chunks.push((wad, slot, aligned));
+            let mut built: Vec<(PathBuf, Entry, Arc<Vec<u8>>)> = Vec::with_capacity(targets.len());
+            let mut ok = true;
+            for (wad, slot) in targets {
+                if let Some((_, _, prev)) = built.iter().find(|(_, s, _)| (s.csz, s.usz, s.ck, s.kind) == (slot.csz, slot.usz, slot.ck, slot.kind)) {
+                    built.push((wad, slot, prev.clone()));
+                    continue;
+                }
+                let r = if slot.kind == 0 {
+                    aligned_raw_bnk(data, &slot, Some(&path), &k)
+                } else {
+                    aligned_bnk(data, &slot, &path, &k, &check)
+                };
+                match r {
+                    Ok(a) => built.push((wad, slot, a)),
+                    Err(e) if misfit(&e) => {
+                        ok = false;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if !ok || built.is_empty() {
+                continue;
+            }
+            for (wad, slot, aligned) in built {
+                self.claim(&hosts, &wad, ph);
+                self.chunks.push((wad.clone(), slot, aligned.clone()));
+                self.write_twins(&hosts, &wad, ph, aligned);
+            }
             return Ok(Some(path));
         }
         Ok(None)
@@ -1633,6 +1665,70 @@ impl<'a> ModPlacer<'a> {
         for (champion, wads) in self.b.champion_wads(champions) {
             let roots: Vec<u64> = (0..256).map(|n| path_hash(&format!("data/characters/{champion}/skins/skin{n}.bin"))).filter(|h| modm.contains_key(h)).collect();
             if roots.is_empty() {
+                if !modm.values().any(|d| head4(d) == b"BKHD") {
+                    continue;
+                }
+                let mut named: HashMap<u64, String> = HashMap::new();
+                let mut ref_bins: HashMap<u64, HashSet<u64>> = HashMap::new();
+                for w in &wads {
+                    let idx = bin_index(self.b, w)?;
+                    for (ph, refs) in idx.iter() {
+                        if let Some(r) = refs.first() {
+                            named.entry(*ph).or_insert_with(|| r.1.clone());
+                        }
+                        ref_bins.entry(*ph).or_default().extend(refs.iter().map(|(b, _)| *b));
+                    }
+                }
+                let mut keep_bins: HashSet<u64> = [
+                    path_hash(&format!("data/characters/{champion}/skins/skin0.bin")),
+                    path_hash(&format!("data/characters/{champion}/{champion}.bin")),
+                ]
+                .into();
+                let mut mod_refs: HashSet<u64> = HashSet::new();
+                for d in modm.values() {
+                    if head4(d) != b"PROP" {
+                        continue;
+                    }
+                    mod_refs.extend(prop_strings(d).into_iter().map(|(h, _)| h));
+                    if let Ok(pb) = PropBin::parse(d) {
+                        mod_refs.extend(pb.dependencies.iter().map(|dep| path_hash(&from_latin1(dep))));
+                    }
+                }
+                for (ph, d) in modm {
+                    if head4(d) == b"BKHD" {
+                        if let Some(bins) = ref_bins.get(ph) {
+                            keep_bins.extend(bins.iter().copied());
+                        }
+                    }
+                }
+                for w in &wads {
+                    let (_, shared) = self.b.slots(w)?;
+                    let ordered = self.b.ordered(w)?;
+                    let known: HashSet<u64> = ordered.iter().map(|(ph, _)| *ph).collect();
+                    let mut u64_mod_refs: HashSet<u64> = HashSet::new();
+                    for d in modm.values() {
+                        if head4(d) == b"PROP" {
+                            u64_mod_refs.extend(hash_offsets(d, &known).into_iter().map(|(_, h)| h));
+                        }
+                    }
+                    for (ph, e) in ordered.iter() {
+                        let Some(name) = named.get(ph) else { continue };
+                        let low = name.to_lowercase();
+                        if !BANK_KINDS.iter().any(|k| low.ends_with(k))
+                            || ref_bins.get(ph).is_some_and(|bins| bins.iter().any(|b| keep_bins.contains(b)))
+                            || mod_refs.contains(ph)
+                            || u64_mod_refs.contains(ph)
+                            || modm.contains_key(ph)
+                            || e.dup != 0
+                            || shared.contains(&e.off)
+                            || !matches!(e.kind, 0 | 3)
+                            || self.used_slots.contains(&(wkey(w), *ph))
+                        {
+                            continue;
+                        }
+                        lent.push((name.clone(), *ph, *e, w.clone()));
+                    }
+                }
                 continue;
             }
             let mut scan = wads.clone();
@@ -2532,6 +2628,343 @@ mod tests {
         raw.extend_from_slice(&[0; 4]);
         let w: HashSet<u64> = [42].into();
         assert_eq!(hash_offsets(&raw, &w), vec![(4, 42)]);
+    }
+
+    fn write_test_wad(path: &Path, files: &[(u64, Vec<u8>, u8, usize)]) {
+        let mut head = vec![0u8; 272];
+        head[..3].copy_from_slice(b"RW\x03");
+        head[268..].copy_from_slice(&(files.len() as u32).to_le_bytes());
+        let (mut toc, mut body) = (Vec::new(), Vec::new());
+        let mut off = head.len() + 32 * files.len();
+        for (ph, data, kind, usz) in files {
+            toc.extend(ph.to_le_bytes());
+            toc.extend((off as u32).to_le_bytes());
+            toc.extend((data.len() as u32).to_le_bytes());
+            toc.extend((*usz as u32).to_le_bytes());
+            toc.extend([*kind, 0, 0, 0]);
+            toc.extend(xx3(data).to_le_bytes());
+            body.extend_from_slice(data);
+            off += data.len();
+        }
+        std::fs::write(path, [head, toc, body].concat()).unwrap();
+    }
+
+    fn write_test_global(dir: &Path) {
+        let global_slot_path = serde_json::from_str::<serde_json::Value>(HOST_SLOTS_JSON)
+            .unwrap()["slots"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let global_dummy: Vec<u8> = (0u32..16_384).map(|i| ((i.wrapping_mul(2654435761)) >> 24) as u8).collect();
+        let global_dummy_z = super::super::wad::make_frame(&global_dummy, 1).unwrap();
+        write_test_wad(&dir.join("Global.wad.client"), &[(path_hash(&global_slot_path), global_dummy_z, 3, global_dummy.len())]);
+    }
+
+    fn dummy_bnk(bank_id: u32, payload_len: usize, fill: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 + 8 + payload_len);
+        out.extend_from_slice(b"BKHD");
+        out.extend_from_slice(&24u32.to_le_bytes());
+        out.extend_from_slice(&145u32.to_le_bytes());
+        out.extend_from_slice(&bank_id.to_le_bytes());
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(b"DATA");
+        out.extend_from_slice(&(payload_len as u32).to_le_bytes());
+        out.resize(out.len() + payload_len, fill);
+        out
+    }
+
+    fn prop_bin_with_strings(paths: &[&str]) -> Vec<u8> {
+        use super::super::bintree::{BinObject, Field};
+        let fields: Vec<Field> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Field { name: (i + 1) as u32, value: Value { kind: STRING, data: Data::Raw(s.as_bytes().to_vec()) } })
+            .collect();
+        let obj = BinObject { path_hash: 1, class_hash: 2, fields };
+        PropBin { version: 3, dependencies: Vec::new(), classes: vec![2], objects: vec![encode_object(&obj).unwrap()] }.to_bytes()
+    }
+
+    #[test]
+    fn host_bank_twin_writes_shared_map_donors_when_map_id_none() {
+        let dir = std::env::temp_dir().join(format!("wadalign-shared-bank-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shipping = dir.join("Maps").join("Shipping");
+        std::fs::create_dir_all(&shipping).unwrap();
+        write_test_global(&dir);
+
+        let donor = "assets/sounds/wwise2016/sfx/shared/env_map11_bloom2025_audio.bnk";
+        let donor_ph = path_hash(donor);
+        let slot_bytes = dummy_bnk(wwise_hash("env_map11_bloom2025_audio"), 40_000, 0x11);
+        let m11 = shipping.join("Map11.wad.client");
+        let m12 = shipping.join("Map12.wad.client");
+        write_test_wad(&m11, &[(donor_ph, slot_bytes.clone(), 0, slot_bytes.len())]);
+        write_test_wad(&m12, &[(donor_ph, slot_bytes.clone(), 0, slot_bytes.len())]);
+
+        let mut b = PatchBuilder::new(&dir, None, None).unwrap();
+        let mut placer = ModPlacer::new(&mut b, HashSet::new(), HashSet::new(), "test", false);
+        let mod_bnk = dummy_bnk(wwise_hash("warwick_base_sfx_audio"), 20_000, 0x5A);
+        let got = placer.host_bank(&mod_bnk, "assets/sounds/wwise2016/sfx/characters/warwick/skins/base/warwick_base_sfx_audio.bnk", "mod|bank").unwrap();
+        assert_eq!(got.as_deref(), Some(donor));
+        assert_eq!(placer.chunks.len(), 2, "must write both Map11 and Map12");
+        let wads: HashSet<String> = placer.chunks.iter().map(|(w, _, _)| wkey(w)).collect();
+        assert_eq!(wads, [wkey(&m11), wkey(&m12)].into());
+        assert!(Arc::ptr_eq(&placer.chunks[0].2, &placer.chunks[1].2), "identical slots must reuse aligned bytes");
+        for (_, slot, bytes) in &placer.chunks {
+            assert_eq!(bytes.len(), slot.csz);
+            assert_eq!(xx3(bytes), slot.ck);
+            assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), wwise_hash("env_map11_bloom2025_audio"));
+        }
+        assert!(placer.used_slots.contains(&(wkey(&m11), donor_ph)));
+        assert!(placer.used_slots.contains(&(wkey(&m12), donor_ph)));
+        // Second large bank cannot reuse the already claimed donor pair.
+        assert_eq!(placer.host_bank(&mod_bnk, "assets/sounds/wwise2016/sfx/characters/other/other_audio.bnk", "mod|bank").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_bank_solves_separately_when_shared_map_donors_differ() {
+        let dir = std::env::temp_dir().join(format!("wadalign-shared-bank-diff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shipping = dir.join("Maps").join("Shipping");
+        std::fs::create_dir_all(&shipping).unwrap();
+        write_test_global(&dir);
+
+        let donor = "assets/sounds/wwise2016/sfx/shared/env_map11_bloom2025_audio.bnk";
+        let donor_ph = path_hash(donor);
+        let b11 = dummy_bnk(wwise_hash("env_map11_bloom2025_audio"), 40_000, 0x11);
+        let b12 = dummy_bnk(wwise_hash("env_map11_bloom2025_audio"), 48_000, 0x22);
+        let m11 = shipping.join("Map11.wad.client");
+        let m12 = shipping.join("Map12.wad.client");
+        write_test_wad(&m11, &[(donor_ph, b11.clone(), 0, b11.len())]);
+        write_test_wad(&m12, &[(donor_ph, b12.clone(), 0, b12.len())]);
+
+        let mut b = PatchBuilder::new(&dir, None, None).unwrap();
+        let mut placer = ModPlacer::new(&mut b, HashSet::new(), HashSet::new(), "test", false);
+        let mod_bnk = dummy_bnk(wwise_hash("warwick_base_sfx_audio"), 20_000, 0x5A);
+        let got = placer.host_bank(&mod_bnk, "warwick_base_sfx_audio.bnk", "mod|bank").unwrap();
+        assert_eq!(got.as_deref(), Some(donor));
+        assert_eq!(placer.chunks.len(), 2);
+        assert_ne!(placer.chunks[0].2.len(), placer.chunks[1].2.len());
+        for (_, slot, bytes) in &placer.chunks {
+            assert_eq!(bytes.len(), slot.csz);
+            assert_eq!(xx3(bytes), slot.ck);
+            assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), wwise_hash("env_map11_bloom2025_audio"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_bank_skips_shared_donor_if_installed_map_misses_slot() {
+        let dir = std::env::temp_dir().join(format!("wadalign-shared-bank-miss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shipping = dir.join("Maps").join("Shipping");
+        std::fs::create_dir_all(&shipping).unwrap();
+        write_test_global(&dir);
+
+        let donor = "assets/sounds/wwise2016/sfx/shared/env_map11_bloom2025_audio.bnk";
+        let donor_ph = path_hash(donor);
+        let b11 = dummy_bnk(wwise_hash("env_map11_bloom2025_audio"), 40_000, 0x11);
+        let m11 = shipping.join("Map11.wad.client");
+        let m12 = shipping.join("Map12.wad.client");
+        write_test_wad(&m11, &[(donor_ph, b11.clone(), 0, b11.len())]);
+        // Map12 exists on disk but Riot removed the seasonal donor slot from it.
+        write_test_wad(&m12, &[]);
+
+        let mut b = PatchBuilder::new(&dir, None, None).unwrap();
+        let mut placer = ModPlacer::new(&mut b, HashSet::new(), HashSet::new(), "test", false);
+        let mod_bnk = dummy_bnk(wwise_hash("warwick_base_sfx_audio"), 20_000, 0x5A);
+        let got = placer.host_bank(&mod_bnk, "warwick_base_sfx_audio.bnk", "mod|bank").unwrap();
+        assert_eq!(got, None, "must not half-write Map11 when Map12 lacks the donor slot");
+        assert!(placer.chunks.is_empty());
+        assert!(placer.used_slots.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_bank_keeps_single_map_when_map_id_is_explicit() {
+        let dir = std::env::temp_dir().join(format!("wadalign-explicit-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shipping = dir.join("Maps").join("Shipping");
+        std::fs::create_dir_all(&shipping).unwrap();
+        write_test_global(&dir);
+
+        let donor = "assets/sounds/wwise2016/sfx/shared/env_map11_bloom2025_audio.bnk";
+        let donor_ph = path_hash(donor);
+        let slot_bytes = dummy_bnk(wwise_hash("env_map11_bloom2025_audio"), 40_000, 0x11);
+        let m11 = shipping.join("Map11.wad.client");
+        let m12 = shipping.join("Map12.wad.client");
+        write_test_wad(&m11, &[(donor_ph, slot_bytes.clone(), 0, slot_bytes.len())]);
+        write_test_wad(&m12, &[(donor_ph, slot_bytes.clone(), 0, slot_bytes.len())]);
+
+        let mut b = PatchBuilder::new(&dir, Some(11), None).unwrap();
+        let mut placer = ModPlacer::new(&mut b, HashSet::new(), HashSet::new(), "test", false);
+        let mod_bnk = dummy_bnk(wwise_hash("warwick_base_sfx_audio"), 20_000, 0x5A);
+        let got = placer.host_bank(&mod_bnk, "warwick_base_sfx_audio.bnk", "mod|bank").unwrap();
+        assert_eq!(got.as_deref(), Some(donor));
+        assert_eq!(placer.chunks.len(), 1, "explicit map_id=Some(11) must only write Map11");
+        assert_eq!(wkey(&placer.chunks[0].0), wkey(&m11));
+        assert!(!placer.used_slots.contains(&(wkey(&m12), donor_ph)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_only_mod_unlocks_other_skin_banks_and_protects_touched_skins() {
+        let dir = std::env::temp_dir().join(format!("wadalign-audio-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let champs = dir.join("Champions");
+        std::fs::create_dir_all(&champs).unwrap();
+        write_test_global(&dir);
+
+        let base_audio = "assets/sounds/wwise2016/sfx/characters/warwick/skins/base/warwick_base_sfx_audio.bnk";
+        let base_events = "assets/sounds/wwise2016/sfx/characters/warwick/skins/base/warwick_base_sfx_events.bnk";
+        let root_audio = "assets/sounds/wwise2016/sfx/characters/warwick/skins/base/warwick_root_sfx_audio.bnk";
+        let skin3_extra = "assets/sounds/wwise2016/sfx/characters/warwick/skins/s3/warwick_s3_extra_audio.bnk";
+        let skin4_mod_ref = "assets/sounds/wwise2016/sfx/characters/warwick/skins/s4/warwick_s4_sfx_audio.bnk";
+        let skin5_audio = "assets/sounds/wwise2016/sfx/warwick_s5_audio.bnk";
+        let skin0_ph = path_hash("data/characters/warwick/skins/skin0.bin");
+        let skin3_ph = path_hash("data/characters/warwick/skins/skin3.bin");
+        let skin4_ph = path_hash("data/characters/warwick/skins/skin4.bin");
+        let skin5_ph = path_hash("data/characters/warwick/skins/skin5.bin");
+        let root_ph = path_hash("data/characters/warwick/warwick.bin");
+
+        // skin3 also references base_audio plus its own skin3_extra bank, so skin3_extra must be protected too.
+        let skin3_bin = prop_bin_with_strings(&[base_audio, skin3_extra]);
+        let skin4_bin = prop_bin_with_strings(&[skin4_mod_ref]);
+        let skin5_bin = prop_bin_with_strings(&[skin5_audio]);
+        let root_bin = prop_bin_with_strings(&[root_audio]);
+        // Give skin0.bin enough high-entropy strings so its compressed slot easily holds a skip frame after repointing.
+        let mut skin0_padded_strings = vec![base_audio, base_events];
+        let extra: Vec<String> = (0u32..120).map(|i| format!("assets/characters/warwick/pad_{i:03}_{:08x}.tex", i.wrapping_mul(2654435761u32))).collect();
+        skin0_padded_strings.extend(extra.iter().map(String::as_str));
+        let skin0_big = prop_bin_with_strings(&skin0_padded_strings);
+
+        let wad = champs.join("Warwick.wad.client");
+        let b_base_a = dummy_bnk(wwise_hash("warwick_base_sfx_audio"), 4_000, 0x10);
+        let b_base_e = dummy_bnk(wwise_hash("warwick_base_sfx_events"), 40_000, 0x20);
+        let b_root_a = dummy_bnk(wwise_hash("warwick_root_sfx_audio"), 40_000, 0x30);
+        let b_skin3_e = dummy_bnk(wwise_hash("warwick_s3_extra_audio"), 40_000, 0x35);
+        let b_skin4_a = dummy_bnk(wwise_hash("warwick_s4_sfx_audio"), 48_000, 0x38);
+        let b_skin5_a = dummy_bnk(wwise_hash("warwick_s5_audio"), 40_000, 0x40);
+        write_test_wad(
+            &wad,
+            &[
+                (skin0_ph, super::super::wad::make_frame(&skin0_big, -5).unwrap(), 3, skin0_big.len()),
+                (skin3_ph, make_frame_hint(&skin3_bin, 3, skin3_bin.len()).unwrap(), 3, skin3_bin.len()),
+                (skin4_ph, make_frame_hint(&skin4_bin, 3, skin4_bin.len()).unwrap(), 3, skin4_bin.len()),
+                (skin5_ph, make_frame_hint(&skin5_bin, 3, skin5_bin.len()).unwrap(), 3, skin5_bin.len()),
+                (root_ph, make_frame_hint(&root_bin, 3, root_bin.len()).unwrap(), 3, root_bin.len()),
+                (path_hash(base_audio), b_base_a.clone(), 0, b_base_a.len()),
+                (path_hash(base_events), b_base_e.clone(), 0, b_base_e.len()),
+                (path_hash(root_audio), b_root_a.clone(), 0, b_root_a.len()),
+                (path_hash(skin3_extra), b_skin3_e.clone(), 0, b_skin3_e.len()),
+                (path_hash(skin4_mod_ref), b_skin4_a.clone(), 0, b_skin4_a.len()),
+                (path_hash(skin5_audio), b_skin5_a.clone(), 0, b_skin5_a.len()),
+            ],
+        );
+
+        let mut b = PatchBuilder::new(&dir, None, None).unwrap();
+        let mut placer = ModPlacer::new(&mut b, HashSet::new(), HashSet::new(), "sigma", false);
+        let mod_audio = Arc::new(dummy_bnk(wwise_hash("warwick_base_sfx_audio"), 16_000, 0x77));
+        // A mod shipping a non-skin PROP BIN (e.g. warwick.bin) that references skin4_mod_ref must also protect skin4_mod_ref.
+        let mod_root_bin = Arc::new(prop_bin_with_strings(&[skin4_mod_ref]));
+        let modm: HashMap<u64, Arc<Vec<u8>>> = [(path_hash(base_audio), mod_audio.clone()), (root_ph, mod_root_bin)].into();
+        let champs_set: BTreeSet<String> = ["warwick".to_string()].into();
+        let (freed, lent) = placer.freed_slots(&modm, &HashMap::new(), &champs_set).unwrap();
+        assert!(freed.is_empty());
+        let lent_names: Vec<&str> = lent.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(
+            lent_names,
+            vec![skin5_audio],
+            "must lend skin5 audio while protecting base_events, root_audio, skin3_extra, and mod-referenced skin4_mod_ref"
+        );
+
+        // End-to-end place() with audio-only mod (no skin*.bin) must host in skin5 and repoint skin0.bin.
+        placer.place(vec![ModFile { wad: "Warwick.wad.client".into(), ph: path_hash(base_audio), data: mod_audio }]).unwrap();
+        assert!(placer.used_slots.contains(&(wkey(&wad), path_hash(skin5_audio))));
+        assert!(placer.used_slots.contains(&(wkey(&wad), skin0_ph)));
+        let skin0_chunk = placer.chunks.iter().find(|(_, s, _)| s.off == cached_toc(&wad).unwrap()[&skin0_ph].off).unwrap();
+        let dec = decompress(&skin0_chunk.2).unwrap();
+        let strs: Vec<String> = path_strings(&dec).iter().map(|(_, s)| s.clone()).collect();
+        assert!(strs.iter().any(|s| s.eq_ignore_ascii_case(skin5_audio)), "skin0.bin must be repointed to lent skin5 bank");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_map_bank_donor_apply_and_restore_round_trip() {
+        use super::super::patch::PatchStore;
+        use std::io::Write;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("wadalign-shared-roundtrip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shipping = dir.join("Maps").join("Shipping");
+        let champs = dir.join("Champions");
+        std::fs::create_dir_all(&shipping).unwrap();
+        std::fs::create_dir_all(&champs).unwrap();
+        write_test_global(&dir);
+
+        let base_audio = "assets/sounds/wwise2016/sfx/characters/warwick/skins/base/warwick_base_sfx_audio.bnk";
+        let donor = "assets/sounds/wwise2016/sfx/shared/env_map11_bloom2025_audio.bnk";
+        let skin0_ph = path_hash("data/characters/warwick/skins/skin0.bin");
+        let mut skin0_strings = vec![base_audio];
+        let extra: Vec<String> = (0u32..120).map(|i| format!("assets/characters/warwick/rt_{i:03}_{:08x}.tex", i.wrapping_mul(2654435761u32))).collect();
+        skin0_strings.extend(extra.iter().map(String::as_str));
+        let skin0_bin = prop_bin_with_strings(&skin0_strings);
+
+        let ww_wad = champs.join("Warwick.wad.client");
+        let small_orig = dummy_bnk(wwise_hash("warwick_base_sfx_audio"), 4_000, 0x10);
+        write_test_wad(
+            &ww_wad,
+            &[
+                (skin0_ph, super::super::wad::make_frame(&skin0_bin, -5).unwrap(), 3, skin0_bin.len()),
+                (path_hash(base_audio), small_orig.clone(), 0, small_orig.len()),
+            ],
+        );
+
+        let donor_bytes = dummy_bnk(wwise_hash("env_map11_bloom2025_audio"), 40_000, 0x22);
+        let m11 = shipping.join("Map11.wad.client");
+        let m12 = shipping.join("Map12.wad.client");
+        write_test_wad(&m11, &[(path_hash(donor), donor_bytes.clone(), 0, donor_bytes.len())]);
+        write_test_wad(&m12, &[(path_hash(donor), donor_bytes.clone(), 0, donor_bytes.len())]);
+        let before_global = std::fs::read(dir.join("Global.wad.client")).unwrap();
+        let before_ww = std::fs::read(&ww_wad).unwrap();
+        let before_m11 = std::fs::read(&m11).unwrap();
+        let before_m12 = std::fs::read(&m12).unwrap();
+
+        // Build a .fantome containing only the oversized warwick_base_sfx_audio.bnk (no skin0.bin).
+        let mod_bnk = dummy_bnk(wwise_hash("warwick_base_sfx_audio"), 16_000, 0x77);
+        let mod_wad_path = dir.join("tmp_warwick.wad.client");
+        write_test_wad(&mod_wad_path, &[(path_hash(base_audio), mod_bnk, 0, 16_000 + 40)]);
+        let pkg = dir.join("sigma_warwick.fantome");
+        {
+            let f = std::fs::File::create(&pkg).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            z.start_file("WAD/Warwick.wad.client", opts).unwrap();
+            z.write_all(&std::fs::read(&mod_wad_path).unwrap()).unwrap();
+            z.finish().unwrap();
+        }
+
+        let mut b = PatchBuilder::new(&dir, None, None).unwrap();
+        b.add(&pkg).unwrap();
+        let mut patch = b.patch().unwrap();
+        let patched_wads: HashSet<String> = patch.wads.iter().map(|w| wkey(&w.game)).collect();
+        assert!(patched_wads.contains(&wkey(&ww_wad)), "Warwick.wad.client must be patched (skin0.bin repointed)");
+        assert!(patched_wads.contains(&wkey(&m11)), "Map11.wad.client must be patched");
+        assert!(patched_wads.contains(&wkey(&m12)), "Map12.wad.client must be patched");
+
+        let store = PatchStore::new(&dir.join("state"));
+        store.keep_originals(&mut patch);
+        store.apply(&mut patch, Duration::from_secs(2), &|| false).unwrap();
+        assert_ne!(std::fs::read(&m11).unwrap(), before_m11);
+        assert_ne!(std::fs::read(&m12).unwrap(), before_m12);
+        assert_ne!(std::fs::read(&ww_wad).unwrap(), before_ww);
+        assert!(store.restore(Duration::from_secs(2), &|| false, Some(&dir)).unwrap());
+        assert_eq!(std::fs::read(dir.join("Global.wad.client")).unwrap(), before_global);
+        assert_eq!(std::fs::read(&m11).unwrap(), before_m11);
+        assert_eq!(std::fs::read(&m12).unwrap(), before_m12);
+        assert_eq!(std::fs::read(&ww_wad).unwrap(), before_ww);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Gerçek oyun dosyalarıyla, yalnız okuyarak: WADALIGN_FINAL ve
