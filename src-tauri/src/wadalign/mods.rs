@@ -145,6 +145,92 @@ fn map_bins() -> &'static HashSet<u64> {
     M.get_or_init(|| (0..100).map(|n| path_hash(&format!("data/maps/shipping/map{n}/map{n}.bin"))).collect())
 }
 
+/// One way to fit a BIN that overflows its own slot. The `split` objects go to
+/// borrowed slots as `k` dependency parts balanced by size (`k` in `part_counts`);
+/// the `core` objects follow as one last, atomic part. The stub keeps the rest and
+/// links to the parts in load order. The BIN's own dependencies go with the core
+/// part if there is one, else with the first split part.
+#[derive(Debug)]
+struct HostPlan {
+    split: Vec<usize>,
+    max_split: usize,
+    core: Vec<usize>,
+}
+
+impl HostPlan {
+    fn part_counts(&self) -> std::ops::RangeInclusive<usize> {
+        usize::from(!self.split.is_empty())..=self.max_split.min(self.split.len())
+    }
+
+    fn parts(&self, pb: &PropBin, k: usize) -> Result<Vec<Vec<u8>>, String> {
+        let sub = |idx: &[usize], deps: bool| {
+            PropBin {
+                version: pb.version,
+                dependencies: if deps { pb.dependencies.clone() } else { Vec::new() },
+                classes: idx.iter().map(|&i| pb.classes[i]).collect(),
+                objects: idx.iter().map(|&i| pb.objects[i].clone()).collect(),
+            }
+            .to_bytes()
+        };
+        let mut out = if k == 0 { Vec::new() } else { split_prop(&sub(&self.split, self.core.is_empty()), k)? };
+        if !self.core.is_empty() {
+            out.push(sub(&self.core, true));
+        }
+        Ok(out)
+    }
+
+    fn kept(&self, n: usize) -> Vec<usize> {
+        let moved: HashSet<usize> = self.split.iter().chain(&self.core).copied().collect();
+        (0..n).filter(|i| !moved.contains(i)).collect()
+    }
+}
+
+/// The plans `place_hosted` tries, in order. Map BINs move particle definitions,
+/// then their largest objects. Other BINs move whole into one slot; failing that,
+/// only their particle definitions (leaves nothing else links through) are split
+/// off, so records, abilities and spells that link to each other always load
+/// from the same file.
+fn host_plans(pb: &PropBin, ph: u64, slot_usz: usize) -> Vec<HostPlan> {
+    let n = pb.objects.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let vfx_class = fnv1a("VfxSystemDefinitionData");
+    if !map_bins().contains(&ph) {
+        let (vfx, core): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| pb.classes[i] == vfx_class);
+        let mut plans = vec![HostPlan { split: Vec::new(), max_split: 0, core: (0..n).collect() }];
+        if !vfx.is_empty() {
+            plans.push(HostPlan { split: vfx.clone(), max_split: 8, core: Vec::new() });
+            if !core.is_empty() {
+                plans.push(HostPlan { split: vfx, max_split: 7, core });
+            }
+        }
+        return plans;
+    }
+    let movable: Vec<usize> = (0..n).filter(|&i| !keep_in_place().contains(&pb.classes[i])).collect();
+    let mut plans = Vec::new();
+    let vfx: Vec<usize> = movable.iter().copied().filter(|&i| pb.classes[i] == vfx_class).collect();
+    if !vfx.is_empty() {
+        plans.push(HostPlan { split: vfx.clone(), max_split: 8, core: Vec::new() });
+    }
+    let mut by_size = movable;
+    by_size.sort_by_key(|&i| std::cmp::Reverse(pb.objects[i].len()));
+    let (mut moved, mut size) = (Vec::new(), 0usize);
+    let rest: usize = pb.objects.iter().map(|o| o.len() + 8).sum();
+    for i in by_size {
+        if (rest - size) as f64 <= slot_usz as f64 * 0.8 && !moved.is_empty() {
+            break;
+        }
+        moved.push(i);
+        size += pb.objects[i].len() + 8;
+    }
+    moved.sort();
+    if !moved.is_empty() && moved != vfx {
+        plans.push(HostPlan { split: moved, max_split: 8, core: Vec::new() });
+    }
+    plans
+}
+
 /// `Ad.xx_YY.wad.client` → (Ad, xx_YY).
 fn locale_match(name: &str) -> Option<(String, String)> {
     let low = name.to_lowercase();
@@ -1339,9 +1425,8 @@ impl<'a> ModPlacer<'a> {
         Ok(false)
     }
 
-    /// Bir BIN'i kendi slotuna yazar; sığmazsa nesnelerinin bir kısmını
-    /// Global'e taşıyıp bağlar (önce parçacık tanımları, sonra en büyükler,
-    /// harita BIN'i değilse hepsi).
+    /// Writes a BIN to its own slot; if it does not fit, moves objects to borrowed
+    /// slots and links them from a stub in its slot (see `host_plans`).
     pub fn place_hosted(&mut self, wad: &Path, ph: u64, slot: &Entry, data: &[u8]) -> BResult<bool> {
         match self.write(wad, slot, data, &format!("mod|bin|{ph}"), 100, false) {
             Ok(()) => return Ok(true),
@@ -1349,57 +1434,23 @@ impl<'a> ModPlacer<'a> {
             Err(e) => return Err(e),
         }
         let pb = PropBin::parse(data)?;
-        let n = pb.objects.len();
-        let movable: Vec<usize> = (0..n).filter(|&i| !keep_in_place().contains(&pb.classes[i])).collect();
-        let vfx_class = fnv1a("VfxSystemDefinitionData");
-        let mut plans: Vec<Vec<usize>> = Vec::new();
-        let vfx: Vec<usize> = movable.iter().copied().filter(|&i| pb.classes[i] == vfx_class).collect();
-        if !vfx.is_empty() {
-            plans.push(vfx.clone());
-        }
-        let mut by_size = movable.clone();
-        by_size.sort_by_key(|&i| std::cmp::Reverse(pb.objects[i].len()));
-        let (mut moved, mut size) = (Vec::new(), 0usize);
-        let rest: usize = pb.objects.iter().map(|o| o.len() + 8).sum();
-        for i in by_size {
-            if (rest - size) as f64 <= slot.usz as f64 * 0.8 && !moved.is_empty() {
-                break;
-            }
-            moved.push(i);
-            size += pb.objects[i].len() + 8;
-        }
-        let mut sm = moved.clone();
-        sm.sort();
-        if !moved.is_empty() && sm != vfx {
-            plans.push(moved);
-        }
-        if !map_bins().contains(&ph) {
-            plans.push((0..n).collect());
-        }
-        for plan in plans {
+        for plan in host_plans(&pb, ph, slot.usz) {
             self.check()?;
-            if self.host_objects(wad, ph, slot, &pb, plan.into_iter().collect())? {
+            if self.host_objects(wad, ph, slot, &pb, &plan)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    fn host_objects(&mut self, wad: &Path, ph: u64, slot: &Entry, pb: &PropBin, hosted: BTreeSet<usize>) -> BResult<bool> {
-        let part_bin = PropBin {
-            version: pb.version,
-            dependencies: pb.dependencies.clone(),
-            classes: hosted.iter().map(|&i| pb.classes[i]).collect(),
-            objects: hosted.iter().map(|&i| pb.objects[i].clone()).collect(),
-        }
-        .to_bytes();
-        let keep: Vec<usize> = (0..pb.objects.len()).filter(|i| !hosted.contains(i)).collect();
-        for parts in 1..=hosted.len().min(8) {
+    fn host_objects(&mut self, wad: &Path, ph: u64, slot: &Entry, pb: &PropBin, plan: &HostPlan) -> BResult<bool> {
+        let keep = plan.kept(pb.objects.len());
+        for parts in plan.part_counts() {
             let taken = (self.used_pool.clone(), self.used_slots.clone());
             let written = self.chunks.len();
             let mut links = Vec::new();
             let mut all = true;
-            for part in split_prop(&part_bin, parts)? {
+            for part in plan.parts(pb, parts)? {
                 match self.host(&part, &format!("mod|binpart|{ph}"), None)? {
                     Some(h) => links.push(h),
                     None => {
@@ -2532,6 +2583,127 @@ mod tests {
         raw.extend_from_slice(&[0; 4]);
         let w: HashSet<u64> = [42].into();
         assert_eq!(hash_offsets(&raw, &w), vec![(4, 42)]);
+    }
+
+    const CORE_CLASSES: [&str; 3] = ["CharacterRecord", "AbilityObject", "SpellObject"];
+
+    /// A PROP v3 BIN with one object per (class, string length), in order.
+    fn prop_bin(objects: &[(&str, usize)]) -> PropBin {
+        let mut pb = PropBin { version: 3, dependencies: vec![b"DATA/Characters/Warwick/Shared.bin".to_vec()], classes: vec![], objects: vec![] };
+        for (i, (class, len)) in objects.iter().enumerate() {
+            let mut blob = (0x5000u32 + i as u32).to_le_bytes().to_vec();
+            blob.extend_from_slice(&1u16.to_le_bytes());
+            blob.extend_from_slice(&0x1234u32.to_le_bytes());
+            blob.push(STRING);
+            blob.extend_from_slice(&(*len as u16).to_le_bytes());
+            blob.extend(std::iter::repeat_n(b'a', *len));
+            pb.classes.push(fnv1a(class));
+            pb.objects.push(blob);
+        }
+        pb
+    }
+
+    /// Champion root BIN: the core chain interleaved with ten VFX leaves.
+    fn champion_bin() -> PropBin {
+        let v = ("VfxSystemDefinitionData", 300);
+        prop_bin(&[
+            ("CharacterRecord", 900),
+            v,
+            v,
+            ("AbilityObject", 200),
+            v,
+            ("SpellObject", 400),
+            v,
+            v,
+            ("AbilityObject", 200),
+            ("SpellObject", 400),
+            v,
+            v,
+            ("SkinCharacterDataProperties", 500),
+            v,
+            ("SpellObject", 400),
+            v,
+            v,
+        ])
+    }
+
+    fn champion_ph() -> u64 {
+        path_hash("data/characters/warwick/warwick.bin")
+    }
+
+    #[test]
+    fn non_map_bin_moves_whole_to_one_slot_first() {
+        let pb = champion_bin();
+        let plans = host_plans(&pb, champion_ph(), 64);
+        let first = &plans[0];
+        assert_eq!(first.part_counts(), 0..=0);
+        assert_eq!(first.parts(&pb, 0).unwrap(), vec![pb.to_bytes()]);
+        assert!(first.kept(pb.objects.len()).is_empty());
+    }
+
+    #[test]
+    fn non_map_fallbacks_split_only_vfx_leaves() {
+        let pb = champion_bin();
+        let n = pb.objects.len();
+        let vfx = fnv1a("VfxSystemDefinitionData");
+        let non_leaf = (0..n).filter(|&i| pb.classes[i] != vfx).count();
+        let plans = host_plans(&pb, champion_ph(), 64);
+        assert_eq!(plans.len(), 3);
+        assert_eq!(plans[1].part_counts(), 1..=8);
+        assert_eq!(plans[2].part_counts(), 1..=7);
+        for (p, plan) in plans.iter().enumerate() {
+            for k in plan.part_counts() {
+                let parts: Vec<PropBin> = plan.parts(&pb, k).unwrap().iter().map(|b| PropBin::parse(b).unwrap()).collect();
+                assert!(parts.len() <= 8, "plan {p}: {} parts", parts.len());
+                let kept = plan.kept(n);
+                // Every file the game loads: the hosted parts in order, then the stub.
+                let mut files: Vec<Vec<u32>> = parts.iter().map(|b| b.classes.clone()).collect();
+                files.push(kept.iter().map(|&i| pb.classes[i]).collect());
+                assert_eq!(files.iter().map(Vec::len).sum::<usize>(), n, "plan {p}, k {k}: objects lost or duplicated");
+                let holders: Vec<usize> = (0..files.len()).filter(|&f| files[f].iter().any(|&c| c != vfx)).collect();
+                assert_eq!(holders.len(), 1, "plan {p}, k {k}: non-leaf objects split across {holders:?}");
+                let core = holders[0];
+                assert_eq!(files[core].iter().filter(|&&c| c != vfx).count(), non_leaf);
+                for class in CORE_CLASSES {
+                    assert!(files[core].contains(&fnv1a(class)));
+                }
+                // The core is the stub or the last hosted part, so every leaf loads before it.
+                assert!(core == files.len() - 1 || core == parts.len() - 1, "plan {p}, k {k}: core is part {core}");
+                assert_eq!(parts.iter().filter(|b| b.dependencies == pb.dependencies).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn non_map_bin_without_vfx_is_never_split() {
+        let pb = prop_bin(&[("CharacterRecord", 900), ("AbilityObject", 200), ("SpellObject", 400), ("SpellObject", 4000)]);
+        let plans = host_plans(&pb, champion_ph(), 64);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].part_counts(), 0..=0);
+        assert_eq!(plans[0].parts(&pb, 0).unwrap(), vec![pb.to_bytes()]);
+    }
+
+    #[test]
+    fn map_bin_keeps_vfx_then_by_size_plans() {
+        let pb = prop_bin(&[
+            ("MapSkin", 6000),
+            ("VfxSystemDefinitionData", 300),
+            ("StaticMaterialDef", 4000),
+            ("VfxSystemDefinitionData", 300),
+            ("MapPlaceableContainer", 100),
+        ]);
+        let rest: usize = pb.objects.iter().map(|o| o.len() + 8).sum();
+        let plans = host_plans(&pb, path_hash("data/maps/shipping/map11/map11.bin"), rest);
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].split, vec![1, 3]);
+        assert_eq!(plans[1].split, vec![2]);
+        for plan in &plans {
+            assert!(plan.core.is_empty());
+            assert_eq!(plan.part_counts(), 1..=plan.split.len());
+            assert!(plan.kept(pb.objects.len()).contains(&0));
+        }
+        let tight = host_plans(&pb, path_hash("data/maps/shipping/map11/map11.bin"), 1);
+        assert_eq!(tight[1].split, vec![1, 2, 3, 4]);
     }
 
     /// Gerçek oyun dosyalarıyla, yalnız okuyarak: WADALIGN_FINAL ve
