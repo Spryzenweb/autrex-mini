@@ -20,7 +20,8 @@ const MAGIC: &[u8; 5] = b"RWPL1";
 const MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 const DISK_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 /// Yerleştirme kurallarının sürümü: kurallar değişince eski planlar kullanılmaz
-pub const RULES: u32 = 12;
+/// 13: locale WADs follow the client's locale, voice files its locale's paths
+pub const RULES: u32 = 13;
 /// Kostüm kurallarının kendi sürümü, indirilen kostüm paketleri için (adı
 /// kostüm/kroma kimliği olanlar): değişince yalnız onların yerleşimleri
 /// yeniden yapılır. 2: 0.1–0.2 sürümleri bazılarını genel mod kurallarıyla
@@ -102,11 +103,15 @@ pub fn game_version(final_dir: &Path) -> String {
     version
 }
 
-/// Bir paketin planlarının anahtarı: dosya (boyutu ve zamanı), harita ve kurallar.
-pub fn package_key(path: &Path, map_id: Option<i64>) -> Option<String> {
+/// A package's plan key: the file (size and time), the map, the rules and the
+/// client's *locale* (each locale writes to its own locale WADs).
+pub fn package_key(path: &Path, map_id: Option<i64>, locale: Option<&str>) -> Option<String> {
     let m = std::fs::metadata(path).ok()?;
     let map = map_id.map(|m| m.to_string()).unwrap_or_else(|| "None".into());
     let mut text = format!("{}|{}|{map}|rules{RULES}", m.len(), mtime_ns(&m));
+    if let Some(l) = locale {
+        text.push_str(&format!("|{}", l.to_lowercase()));
+    }
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     if !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit()) {
         text.push_str(&format!("|skin{SKIN_RULES}"));

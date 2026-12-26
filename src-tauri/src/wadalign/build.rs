@@ -460,6 +460,8 @@ pub struct PatchBuilder {
     plans: Option<Arc<super::plans::PlanCache>>,
     /// Haritanın BIN'ine ayrılmış slotlar (reserve_map_bin): (havuz, slotlar)
     map_bin_reserved: (HashSet<u64>, HashSet<(String, u64)>),
+    /// The client's locale (PatchBuilder::active_locale); None: not read yet
+    pub(super) active_locale: Option<Option<String>>,
 }
 
 impl PatchBuilder {
@@ -495,6 +497,7 @@ impl PatchBuilder {
             game_reader: None,
             plans: None,
             map_bin_reserved: (HashSet::new(), HashSet::new()),
+            active_locale: None,
         })
     }
 
@@ -776,7 +779,12 @@ impl PatchBuilder {
         // Saklanan bir yerleşimi: kendi, başka paketlerin çevresinde yapılanlar
         // (haritanın BIN'i ne olursa olsun), sonra BIN'i şimdiki durumundan düzenleyenler
         let tag = self.map_bin_tag();
-        let key = if self.plans.is_some() { super::plans::package_key(package, self.map_id) } else { None };
+        let key = if self.plans.is_some() {
+            let locale = self.active_locale();
+            super::plans::package_key(package, self.map_id, locale.as_deref())
+        } else {
+            None
+        };
         if let Some(k) = &key {
             let mut keys = vec![k.clone()];
             keys.extend(super::plans::variant_keys(k, ""));
@@ -905,7 +913,7 @@ impl PatchBuilder {
             return Err(BuildError::Unsupported(format!("the game has no {champion}.wad.client")));
         }
         let (champ_ents, _) = self.slots(&champ_wad)?;
-        // Oyunun dili: şampiyonun tek dil WAD'ınınki
+        // The client's locale: that of the champion's locale WAD it loads
         let lc = champion.to_lowercase();
         let locales: Vec<String> = std::fs::read_dir(&self.champions_dir)
             .map(|rd| {
@@ -919,7 +927,9 @@ impl PatchBuilder {
                     .collect()
             })
             .unwrap_or_default();
-        let locale = (locales.len() == 1).then(|| locales[0].clone());
+        let active = self.active_locale();
+        let installed: Vec<&str> = locales.iter().map(String::as_str).collect();
+        let locale = super::mods::loaded_locale(&installed, active.as_deref()).map(str::to_string);
 
         let skin0_path = format!("data/characters/{lc}/skins/skin0.bin");
         let anim0_path = format!("data/characters/{lc}/animations/skin0.bin");
